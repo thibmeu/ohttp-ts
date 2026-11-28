@@ -385,7 +385,8 @@ try {
   // browser's status-0 opaque redirect. Report that encapsulated too.
   return await context
     .encapsulateResponse(response)
-    .catch(() => context.encapsulateResponse(new Response(null, { status: 502 })));
+    .catch(() => context.encapsulateResponse(new Response(null, { status: 502 })))
+    .catch((cause) => Promise.reject(new Error("cannot encapsulate", { cause })));
 } catch (err) {
   if (!isOHTTPError(err)) throw err;
   const badRequest = new Response(null, { status: 400 });
