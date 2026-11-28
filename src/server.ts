@@ -705,7 +705,7 @@ export class ChunkedOHTTPServer {
 			);
 
 			// Create a stream from remainder + rest of request body
-			ciphertextStream = streamFromReader(reader, remainder, signal);
+			ciphertextStream = streamFromReader(reader, remainder, signal, asInvalidMessage);
 		} catch (error) {
 			try {
 				await reader.cancel(error);
@@ -801,7 +801,11 @@ export class ChunkedOHTTPServer {
 				? decoded
 				: new Request(decoded, {
 						body: mapStreamErrors(decoded.body, (error) =>
-							signal.aborted ? signal.reason : asInvalidMessage(error),
+							signal.aborted
+								? signal.reason
+								: error instanceof OHTTPError
+									? error
+									: new OHTTPError(asInvalidMessage(error).code, context),
 						),
 						duplex: "half",
 					} as StreamingRequestInit);
