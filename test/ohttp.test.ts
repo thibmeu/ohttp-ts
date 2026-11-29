@@ -563,6 +563,20 @@ describe("RFC 9458 Appendix A test vectors", () => {
 		expect(toHex(encapsulatedResponse)).toBe(vector.encapsulatedResponse);
 	});
 
+	// The plaintext omits the empty header section, which the high-level API must accept.
+	it("decodes the RFC's request plaintext", async () => {
+		const { keyConfig } = await rfcServer();
+		const { request } = await new OHTTPServer([keyConfig]).decapsulateRequest(
+			new Request("https://gateway.example/", {
+				method: "POST",
+				headers: { "Content-Type": MediaType.REQUEST },
+				body: hex(vector.encapsulatedRequest),
+			}),
+		);
+		expect(request.method).toBe("GET");
+		expect(request.url).toBe("https://example.com/");
+	});
+
 	it("uses max(Nn, Nk) for the response nonce, as the RFC's vector does", async () => {
 		const { suite } = await rfcServer();
 		expect(getResponseNonceLength(suite)).toBe(hex(vector.responseNonce).length);

@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- The RFC 9458 Appendix A request and response plaintexts, which omit the empty
+  header section, now decode. Requires bhttp-ts 0.7.2.
+- The README gateway example checks the whole origin and no longer follows redirects.
+
 ## [0.7.2] - 2026-11-26
 
 ### Fixed
