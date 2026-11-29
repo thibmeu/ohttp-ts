@@ -563,8 +563,7 @@ describe("RFC 9458 Appendix A test vectors", () => {
 		expect(toHex(encapsulatedResponse)).toBe(vector.encapsulatedResponse);
 	});
 
-	// The plaintext omits the empty header section; RFC 9292 Section 3.8 only
-	// names trailers and content, but the high-level API must accept it.
+	// The plaintext omits the empty header section, which the high-level API must accept.
 	it("decodes the RFC's request plaintext", async () => {
 		const { keyConfig } = await rfcServer();
 		const { request } = await new OHTTPServer([keyConfig]).decapsulateRequest(

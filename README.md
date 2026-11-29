@@ -359,33 +359,24 @@ bounds inside the library avoids contradictory settings at the client and gatewa
 Every failure is an `OHTTPError` carrying a code: `InvalidKeyConfig`,
 `UnknownKeyId`, `UnsupportedCipherSuite`, `DecryptionFailed`,
 `EncryptionFailed`, `InvalidMessage`, and the sequence and size limit codes. Keep
-that detail for your own logs. If decapsulation fails, the relay gets a plain
-400, as [RFC 9458 Section 4.3](https://www.rfc-editor.org/rfc/rfc9458.html#name-request-decapsulation)
-requires. Anything that goes wrong after decryption must reach the client in an
-encapsulated response
-([Section 5.2](https://www.rfc-editor.org/rfc/rfc9458.html#name-errors)), so the
-relay cannot tell it apart from success. This covers a rejected target and a
-failed fetch; for Binary HTTP that does not decode, use `decapsulate()`, which
-returns the context before decoding:
+that detail for your logs. A decapsulation failure gets a plain 400
+([RFC 9458 Section 4.3](https://www.rfc-editor.org/rfc/rfc9458.html#name-request-decapsulation)).
+An error after decryption goes back encapsulated
+([Section 5.2](https://www.rfc-editor.org/rfc/rfc9458.html#name-errors)):
 
 ```typescript
 import { isOHTTPError } from "ohttp-ts";
 
 try {
   const { request, context } = await gateway.decapsulateRequest(ohttpRequest);
-  // The client chooses this URL. Check the whole origin, and do not follow
-  // redirects to origins that were never checked.
+  // The client chooses the URL. Check its origin and do not follow redirects.
   if (new URL(request.url).origin !== "https://example.com") {
     return await context.encapsulateResponse(new Response(null, { status: 403 }));
   }
   const response = await fetch(request, { redirect: "manual" }).catch(
     () => new Response(null, { status: 502 }),
   );
-  // Reading or encoding the target response can still fail, for example on a
-  // browser's status-0 opaque redirect. Report that encapsulated too.
-  return await context
-    .encapsulateResponse(response)
-    .catch(() => context.encapsulateResponse(new Response(null, { status: 502 })));
+  return await context.encapsulateResponse(response);
 } catch (err) {
   if (isOHTTPError(err)) return new Response(null, { status: 400 });
   throw err;
