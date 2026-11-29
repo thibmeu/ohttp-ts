@@ -1785,17 +1785,15 @@ describe("chunked bhttp framing errors", () => {
 		// and it used to escape decapsulateRequest as a non-OHTTPError.
 		const { encapsulatedRequest } = await client.encapsulate(new Uint8Array([0x04, 0x00]));
 
-		const err = await server
-			.decapsulateRequest(
+		await expect(
+			server.decapsulateRequest(
 				new Request("https://gateway.example.com/", {
 					method: "POST",
 					headers: { "Content-Type": MediaType.CHUNKED_REQUEST },
 					body: new Uint8Array(encapsulatedRequest).buffer as ArrayBuffer,
 				}),
-			)
-			.catch((e: unknown) => e);
-		expect(err).toMatchObject({ code: OHTTPErrorCode.InvalidMessage });
-		expect(err).toHaveProperty("context");
+			),
+		).rejects.toThrow(expect.objectContaining({ code: OHTTPErrorCode.InvalidMessage }));
 	});
 });
 
@@ -1920,31 +1918,6 @@ describe("cancelling a peer that keeps sending", () => {
 
 		expect(source.cancelled).toBe(true);
 		expect(request.body?.locked).toBe(false);
-	});
-
-	it("gives no context when the relay's body fails", async () => {
-		const keyConfig = await generateKeyConfig(suite(), 1);
-		const { header } = await new ChunkedOHTTPClient(suite(), keyConfig).createRequestContext();
-		let sent = false;
-		const body = new ReadableStream<Uint8Array>({
-			pull(controller) {
-				if (sent) controller.error(new Error("relay reset"));
-				else controller.enqueue(header);
-				sent = true;
-			},
-		});
-		const err = await new ChunkedOHTTPServer([keyConfig])
-			.decapsulateRequest(
-				new Request("https://gateway.example.com/", {
-					method: "POST",
-					headers: { "Content-Type": MediaType.CHUNKED_REQUEST },
-					body,
-					duplex: "half",
-				} as RequestInit & { duplex: "half" }),
-			)
-			.catch((e: unknown) => e);
-		expect(err).toMatchObject({ code: OHTTPErrorCode.InvalidMessage });
-		expect(err).not.toHaveProperty("context");
 	});
 
 	it("cancels and unlocks a response when key derivation fails", async () => {
@@ -2257,12 +2230,11 @@ describe("chunked HTTP padding", () => {
 
 		// Last padding byte, before the empty final frame (marker + tag).
 		bytes[bytes.length - 33] = (bytes[bytes.length - 33] as number) ^ 1;
-		const err = await server
-			.decapsulateRequest(new Request("https://gateway.example/", { ...init, body: bytes }))
-			.then(({ request }) => collectStream(request.body as ReadableStream<Uint8Array>))
-			.catch((e: unknown) => e);
-		expect(err).toMatchObject({ code: OHTTPErrorCode.DecryptionFailed });
-		expect(err).not.toHaveProperty("context");
+		await expect(
+			server
+				.decapsulateRequest(new Request("https://gateway.example/", { ...init, body: bytes }))
+				.then(({ request }) => collectStream(request.body as ReadableStream<Uint8Array>)),
+		).rejects.toThrow(expect.objectContaining({ code: OHTTPErrorCode.DecryptionFailed }));
 		responseBytes[responseBytes.length - 33] =
 			(responseBytes[responseBytes.length - 33] as number) ^ 1;
 		await expect(

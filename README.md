@@ -364,9 +364,9 @@ that detail for your own logs. If decapsulation fails, the relay gets a plain
 requires. Anything that goes wrong after decryption must reach the client in an
 encapsulated response
 ([Section 5.2](https://www.rfc-editor.org/rfc/rfc9458.html#name-errors)), so the
-relay cannot tell it apart from success. This covers a rejected target, a failed
-fetch, and Binary HTTP that does not decode, which throws an `OHTTPError` with a
-`context`:
+relay cannot tell it apart from success. This covers a rejected target and a
+failed fetch; for Binary HTTP that does not decode, use `decapsulate()`, which
+returns the context before decoding:
 
 ```typescript
 import { isOHTTPError } from "ohttp-ts";
@@ -385,12 +385,10 @@ try {
   // browser's status-0 opaque redirect. Report that encapsulated too.
   return await context
     .encapsulateResponse(response)
-    .catch(() => context.encapsulateResponse(new Response(null, { status: 502 })))
-    .catch((cause) => Promise.reject(new Error("cannot encapsulate", { cause })));
+    .catch(() => context.encapsulateResponse(new Response(null, { status: 502 })));
 } catch (err) {
-  if (!isOHTTPError(err)) throw err;
-  const badRequest = new Response(null, { status: 400 });
-  return err.context ? await err.context.encapsulateResponse(badRequest) : badRequest;
+  if (isOHTTPError(err)) return new Response(null, { status: 400 });
+  throw err;
 }
 ```
 

@@ -6,12 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
-### Added
-
-- When a request decrypts but its Binary HTTP does not decode,
-  `decapsulateRequest` throws an `OHTTPError` with a `context`, so the gateway
-  can send an encapsulated error as RFC 9458 Section 5.2 requires.
-
 ### Fixed
 
 - The RFC 9458 Appendix A request and response plaintexts, which omit the empty

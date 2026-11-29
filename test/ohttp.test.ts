@@ -15,7 +15,7 @@ import {
 	KEM_DHKEM_X25519_HKDF_SHA256,
 } from "hpke";
 import { describe, expect, it, vi } from "vitest";
-import { bhttpDecoder, bhttpEncoder } from "../src/bhttp.js";
+import { bhttpEncoder } from "../src/bhttp.js";
 import { ChunkedOHTTPClient, OHTTPClient } from "../src/client.js";
 import { MediaType } from "../src/constants.js";
 import {
@@ -820,7 +820,7 @@ describe("OHTTP Request/Response API", () => {
 
 		// Create valid OHTTP encapsulation but with invalid binary HTTP inside
 		const invalidBinaryHttp = new Uint8Array([0xff, 0xff, 0xff]); // Invalid binary HTTP
-		const { encapsulatedRequest, context } = await client.encapsulate(invalidBinaryHttp);
+		const { encapsulatedRequest } = await client.encapsulate(invalidBinaryHttp);
 
 		// Server decrypts successfully but bhttp decode fails, which is a framing
 		// error rather than a crypto one
@@ -836,14 +836,6 @@ describe("OHTTP Request/Response API", () => {
 		} catch (e) {
 			expect(e).toBeInstanceOf(OHTTPError);
 			expect((e as OHTTPError).code).toBe(OHTTPErrorCode.InvalidMessage);
-			// RFC 9458 Section 5.2: errors after decryption go back encapsulated.
-			const encapsulated = await (e as OHTTPError).context?.encapsulateResponse(
-				new Response(null, { status: 400 }),
-			);
-			const binary = await context.decryptResponse(
-				new Uint8Array(await (encapsulated as Response).arrayBuffer()),
-			);
-			expect(bhttpDecoder().decodeResponse(binary).status).toBe(400);
 		}
 	});
 });
