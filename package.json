@@ -69,16 +69,16 @@
 	},
 	"devDependencies": {
 		"@arethetypeswrong/cli": "0.18.5",
-		"@biomejs/biome": "2.6.8",
+		"@biomejs/biome": "2.6.9",
 		"@cloudflare/vitest-plugin": "^1.9.0",
-		"@fast-check/vitest": "0.5.0",
+		"@fast-check/vitest": "0.6.0",
 		"@hpke/chacha20poly1305": "1.8.1",
 		"@panva/hpke-noble": "1.1.9",
 		"@playwright/test": "1.65.1",
-		"@types/node": "26.6.6",
-		"@vitest/browser": "5.1.1",
-		"@vitest/browser-playwright": "5.1.1",
-		"@vitest/coverage-v8": "5.1.1",
+		"@types/node": "26.6.11",
+		"@vitest/browser": "5.1.2",
+		"@vitest/browser-playwright": "5.1.2",
+		"@vitest/coverage-v8": "5.1.2",
 		"esbuild": "0.28.2",
 		"esbuild-visualizer": "0.7.0",
 		"fast-check": "4.11.0",
@@ -86,8 +86,8 @@
 		"publint": "0.3.25",
 		"tsdown": "0.23.7",
 		"typescript": "7.0.2",
-		"vite": "8.3.8",
-		"vitest": "5.1.1"
+		"vite": "8.4.0",
+		"vitest": "5.1.2"
 	},
 	"overrides": {
 		"@arethetypeswrong/core": {
