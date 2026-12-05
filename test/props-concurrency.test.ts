@@ -23,14 +23,12 @@ import { OHTTPError, OHTTPErrorCode } from "../src/errors.js";
 import { generateKeyConfig } from "../src/keyConfig.js";
 import { ChunkedOHTTPServer } from "../src/server.js";
 import {
-	collectStream,
 	createResponseDecryptTransform,
 	createResponseEncryptTransform,
-	streamOfBytes,
 } from "../src/streaming.js";
 import { concat } from "../src/utils.js";
 import { bytesArb } from "./props-helpers.js";
-import { aeadOf } from "./test-utils.js";
+import { aeadOf, collectStream, streamOfBytes } from "./test-utils.js";
 
 // ============================================================================
 // Fixtures

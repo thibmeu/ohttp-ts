@@ -1,12 +1,12 @@
 import { AEAD_AES_128_GCM, type RecipientContext, type SenderContext } from "hpke";
 import { describe, expect, it } from "vitest";
 import {
-	collectStream,
 	createRequestDecryptTransform,
 	createRequestEncryptTransform,
 	createResponseDecryptTransform,
 	createResponseEncryptTransform,
 } from "../src/streaming.js";
+import { collectStream } from "./test-utils.js";
 
 describe("streaming crypto pipeline", () => {
 	it.for(["request encrypt", "response encrypt", "request decrypt", "response decrypt"])(

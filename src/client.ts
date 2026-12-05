@@ -1,5 +1,6 @@
 import type { Padding } from "bhttp-ts";
 import type { CipherSuite, Key, SenderContext } from "hpke";
+import { encode as encodeVarint } from "quicvarint";
 import {
 	asInvalidMessage,
 	bhttpDecoder,
@@ -17,7 +18,6 @@ import {
 } from "./constants.ts";
 import {
 	AEAD_TAG_SIZE,
-	assertResponseCrypto,
 	buildRequestHeader,
 	buildRequestInfo,
 	CHUNKED_REQUEST_LABEL,
@@ -30,12 +30,15 @@ import {
 	FINAL_CHUNK_AAD,
 	getResponseNonceLength,
 	openResponseChunk,
+	type ResolvedResponseCrypto,
 	type ResponseCrypto,
+	resolveResponseCrypto,
 } from "./encapsulation.ts";
 import { OHTTPError, OHTTPErrorCode } from "./errors.ts";
 import { INCREMENTAL_HEADER } from "./incremental.ts";
 import {
 	type AeadId,
+	getPublicKeyLength,
 	isValidAeadId,
 	isValidKdfId,
 	isValidKeyId,
@@ -44,14 +47,14 @@ import {
 	supportsKeyConfig,
 } from "./keyConfig.ts";
 import {
-	collectStream,
 	createChunkerTransform,
 	createRequestEncryptTransform,
 	createResponseDecryptTransform,
 	mapStreamErrors,
+	openFramedBytes,
+	readExact,
 	type StreamOperationOptions,
 	streamFromReader,
-	streamOfBytes,
 } from "./streaming.ts";
 import {
 	asOwnedBytes,
@@ -89,6 +92,10 @@ export interface ChunkedOHTTPClientOptions {
 	/**
 	 * Outgoing BHTTP byte multiple (0 disables padding), or a nondecreasing function
 	 * returning a safe integer >= the unpadded size. HTTP helpers only.
+	 *
+	 * Non-zero padding coalesces writes into 16 KiB frames so frame sizes hide
+	 * write boundaries; pass `0` to flush each write immediately (e.g. SSE or
+	 * token streams).
 	 * @default max(1024, padme(size))
 	 */
 	readonly padding?: Padding;
@@ -122,7 +129,7 @@ export interface EncapsulatedRequest {
  * - method: "POST"
  * - headers: { "Content-Type": "message/ohttp-req" }
  * - body: ArrayBuffer (encapsulated request)
- * - signal (the request's), credentials: "omit", referrerPolicy: "no-referrer"
+ * - signal (the request's), credentials: "omit", referrerPolicy: "no-referrer", redirect: "manual"
  *
  * Usage: `fetch(relayUrl, init)` or `new Request(relayUrl, init)`
  */
@@ -210,7 +217,7 @@ const RELAY_INIT = {
  * - headers: { "Content-Type": "message/ohttp-chunked-req", "Incremental": "?1" }
  * - body: ReadableStream (streaming encapsulated request)
  * - duplex: "half" (required for streaming bodies in Node.js/Workers)
- * - signal (the effective one), credentials: "omit", referrerPolicy: "no-referrer"
+ * - signal (the effective one), credentials: "omit", referrerPolicy: "no-referrer", redirect: "manual"
  *
  * Usage: `fetch(relayUrl, init)` or `new Request(relayUrl, init)`
  */
@@ -242,7 +249,7 @@ export class OHTTPClient {
 	readonly #aeadId: AeadId;
 	readonly #requestLabel: string;
 	readonly #responseLabel: string;
-	readonly #responseCrypto: ResponseCrypto | undefined;
+	readonly #responseCrypto: ResolvedResponseCrypto;
 	readonly maxMessageSize: number;
 	readonly #padding: Padding;
 
@@ -254,13 +261,12 @@ export class OHTTPClient {
 	 * @param options - Optional configuration
 	 */
 	constructor(suite: CipherSuite, keyConfig: KeyConfig, options: OHTTPClientOptions = {}) {
-		assertResponseCrypto([suite], options.responseCrypto);
+		this.#responseCrypto = resolveResponseCrypto(suite, options.responseCrypto);
 		this.#suite = suite;
 		// Own copy: the public key is imported once, keyId is read per request
 		this.#keyConfig = { ...keyConfig, publicKey: new Uint8Array(keyConfig.publicKey) };
 		this.#requestLabel = options.requestLabel ?? DEFAULT_REQUEST_LABEL;
 		this.#responseLabel = options.responseLabel ?? DEFAULT_RESPONSE_LABEL;
-		this.#responseCrypto = options.responseCrypto;
 		this.maxMessageSize = resolveMaxMessageSize(
 			options.maxMessageSize ?? DEFAULT_MAX_OHTTP_MESSAGE_SIZE,
 		);
@@ -280,6 +286,9 @@ export class OHTTPClient {
 			!supportsKeyConfig(suite, keyConfig)
 		) {
 			throw new OHTTPError(OHTTPErrorCode.UnsupportedCipherSuite);
+		}
+		if (keyConfig.publicKey.length !== getPublicKeyLength(keyConfig.kemId)) {
+			throw new OHTTPError(OHTTPErrorCode.InvalidKeyConfig);
 		}
 
 		this.#kdfId = rawKdfId;
@@ -377,9 +386,9 @@ export class OHTTPClient {
 			this.maxMessageSize + getResponseNonceLength(this.#suite) + AEAD_TAG_SIZE;
 		const context: HttpClientContext = {
 			async decapsulateResponse(response: Response): Promise<Response> {
-				// Validate content type
+				// RFC 9458 Section 5.2: only 200 carries an Encapsulated Response
 				const contentType = response.headers.get("content-type");
-				if (!isMediaType(contentType, MediaType.RESPONSE)) {
+				if (response.status !== 200 || !isMediaType(contentType, MediaType.RESPONSE)) {
 					void response.body?.cancel().catch(() => {});
 					throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
 				}
@@ -437,7 +446,7 @@ export class ChunkedOHTTPClient {
 	readonly #aeadId: AeadId;
 	readonly #requestLabel: string;
 	readonly #responseLabel: string;
-	readonly #responseCrypto: ResponseCrypto | undefined;
+	readonly #responseCrypto: ResolvedResponseCrypto;
 	readonly maxMessageSize: number;
 	readonly #padding: Padding;
 
@@ -449,13 +458,12 @@ export class ChunkedOHTTPClient {
 	 * @param options - Optional configuration
 	 */
 	constructor(suite: CipherSuite, keyConfig: KeyConfig, options: ChunkedOHTTPClientOptions = {}) {
-		assertResponseCrypto([suite], options.responseCrypto);
+		this.#responseCrypto = resolveResponseCrypto(suite, options.responseCrypto);
 		this.#suite = suite;
 		// Own copy: the public key is imported once, keyId is read per request
 		this.#keyConfig = { ...keyConfig, publicKey: new Uint8Array(keyConfig.publicKey) };
 		this.#requestLabel = options.requestLabel ?? CHUNKED_REQUEST_LABEL;
 		this.#responseLabel = options.responseLabel ?? CHUNKED_RESPONSE_LABEL;
-		this.#responseCrypto = options.responseCrypto;
 		this.maxMessageSize = resolveMaxMessageSize(options.maxMessageSize);
 		this.#padding = resolvePadding(options.padding ?? DEFAULT_PADDING, this.maxMessageSize);
 
@@ -473,6 +481,9 @@ export class ChunkedOHTTPClient {
 			!supportsKeyConfig(suite, keyConfig)
 		) {
 			throw new OHTTPError(OHTTPErrorCode.UnsupportedCipherSuite);
+		}
+		if (keyConfig.publicKey.length !== getPublicKeyLength(keyConfig.kemId)) {
+			throw new OHTTPError(OHTTPErrorCode.InvalidKeyConfig);
 		}
 
 		this.#kdfId = rawKdfId;
@@ -508,12 +519,15 @@ export class ChunkedOHTTPClient {
 		);
 
 		// Setup sender context
-		const { encapsulatedSecret: enc, ctx: senderContext } = await this.#suite.SetupSender(
-			publicKey,
-			{
+		let enc: Uint8Array;
+		let senderContext: SenderContext;
+		try {
+			({ encapsulatedSecret: enc, ctx: senderContext } = await this.#suite.SetupSender(publicKey, {
 				info,
-			},
-		);
+			}));
+		} catch {
+			throw new OHTTPError(OHTTPErrorCode.EncryptionFailed);
+		}
 
 		// Build header
 		const hdr = buildRequestHeader(
@@ -541,7 +555,11 @@ export class ChunkedOHTTPClient {
 				}
 				claimRequest(chunk.length, false);
 				// Non-final: empty AAD
-				return asOwnedBytes(await senderContext.Seal(chunk));
+				try {
+					return asOwnedBytes(await senderContext.Seal(chunk));
+				} catch {
+					throw new OHTTPError(OHTTPErrorCode.EncryptionFailed);
+				}
 			},
 
 			async sealFinalChunk(chunk: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
@@ -551,7 +569,11 @@ export class ChunkedOHTTPClient {
 				claimRequest(chunk.length, true);
 				requestFinished = true;
 				// Final: AAD = "final"
-				return asOwnedBytes(await senderContext.Seal(chunk, FINAL_CHUNK_AAD));
+				try {
+					return asOwnedBytes(await senderContext.Seal(chunk, FINAL_CHUNK_AAD));
+				} catch {
+					throw new OHTTPError(OHTTPErrorCode.EncryptionFailed);
+				}
 			},
 
 			async createResponseContext(responseNonce: Uint8Array): Promise<ChunkedResponseContext> {
@@ -642,14 +664,20 @@ export class ChunkedOHTTPClient {
 		const ctx = await this.createRequestContext();
 		const { senderContext, enc } = senderState(ctx);
 
-		// Chunk + seal through the same pipelined transforms as the streaming API
-		// (the seals run in a concurrent window), then prepend the header.
-		const encapsulatedRequest = await collectStream(
-			streamOfBytes(request)
-				.pipeThrough(createChunkerTransform(DEFAULT_MAX_CHUNK_SIZE))
-				.pipeThrough(createRequestEncryptTransform(senderContext, this.maxMessageSize)),
-			ctx.header,
-		);
+		const parts: Uint8Array[] = [ctx.header];
+		if (request.length === 0) {
+			const ct = await ctx.sealFinalChunk(request);
+			parts.push(encodeVarint(0), ct);
+		} else {
+			for (let i = 0; i < request.length; i += DEFAULT_MAX_CHUNK_SIZE) {
+				const end = Math.min(i + DEFAULT_MAX_CHUNK_SIZE, request.length);
+				const isFinal = end === request.length;
+				const slice = request.subarray(i, end);
+				const ct = isFinal ? await ctx.sealFinalChunk(slice) : await ctx.sealChunk(slice);
+				parts.push(encodeVarint(isFinal ? 0 : ct.length), ct);
+			}
+		}
+		const encapsulatedRequest = concat(parts);
 
 		const suite = this.#suite;
 		const responseLabel = this.#responseLabel;
@@ -669,10 +697,12 @@ export class ChunkedOHTTPClient {
 					responseLabel,
 					responseCrypto,
 				);
-				return collectStream(
-					streamOfBytes(encapsulatedResponse.subarray(nonceLength)).pipeThrough(
-						createResponseDecryptTransform(aead, aeadKey, aeadNonce, maxMessageSize),
-					),
+				return openFramedBytes(
+					encapsulatedResponse.subarray(nonceLength),
+					(ciphertext, isFinal, counter) =>
+						openResponseChunk(aead, aeadKey, aeadNonce, counter, ciphertext, isFinal),
+					maxMessageSize,
+					true,
 				);
 			},
 		};
@@ -701,18 +731,27 @@ export class ChunkedOHTTPClient {
 		request: Request,
 		options: StreamOperationOptions = {},
 	): Promise<EncapsulatedChunkedRequestInit> {
-		const requestCtx = await this.createRequestContext();
+		const maxMessageSize = this.maxMessageSize;
+
+		// Validate and start BHTTP encoding before running KEM setup
+		let bhttpStream: ReadableStream<Uint8Array>;
+		try {
+			bhttpStream = bhttpEncoder().encodeRequestStream(request, {
+				padding: this.#padding,
+				maxMessageSize,
+			});
+		} catch (error) {
+			throw asInvalidMessage(error);
+		}
+
+		const requestCtx = await this.createRequestContext().catch(async (error: unknown) => {
+			await bhttpStream.cancel(error).catch(() => {});
+			throw error;
+		});
 		const { senderContext, enc } = senderState(requestCtx);
 		const suite = this.#suite;
-		const maxMessageSize = this.maxMessageSize;
 		const responseLabel = this.#responseLabel;
 		const responseCrypto = this.#responseCrypto;
-
-		// Encode request to BHTTP stream
-		const bhttpStream = bhttpEncoder().encodeRequestStream(request, {
-			padding: this.#padding,
-			maxMessageSize,
-		});
 
 		// Create the encryption pipeline:
 		// BHTTP bytes → chunker → OHTTP encrypt → framed ciphertext
@@ -727,7 +766,7 @@ export class ChunkedOHTTPClient {
 
 		// Create output stream that prepends header to encrypted chunks
 		const header = requestCtx.header;
-		const finalStream = streamFromReader(encryptedStream.getReader(), header, undefined, (error) =>
+		const finalStream = streamFromReader(encryptedStream.getReader(), header, signal, (error) =>
 			signal.aborted && error === signal.reason ? error : mapBhttpEncodingError(error),
 		);
 
@@ -737,9 +776,9 @@ export class ChunkedOHTTPClient {
 				response: Response,
 				options: StreamOperationOptions = {},
 			): Promise<Response> {
-				// Validate content type
+				// RFC 9458 Section 5.2: only 200 carries an Encapsulated Response
 				const contentType = response.headers.get("content-type");
-				if (!isMediaType(contentType, MediaType.CHUNKED_RESPONSE)) {
+				if (response.status !== 200 || !isMediaType(contentType, MediaType.CHUNKED_RESPONSE)) {
 					void response.body?.cancel().catch(() => {});
 					throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
 				}
@@ -756,23 +795,11 @@ export class ChunkedOHTTPClient {
 				const abort = () => void reader.cancel(signal?.reason).catch(() => {});
 				if (signal?.aborted) abort();
 				else signal?.addEventListener("abort", abort, { once: true });
-				let buffer = new Uint8Array(0);
 				let ciphertextStream: ReadableStream<Uint8Array>;
 				let decryptTransform: ReturnType<typeof createResponseDecryptTransform>;
 
 				try {
-					// Read until we have the nonce
-					while (buffer.length < nonceLength) {
-						const { done, value } = await reader.read();
-						if (done) {
-							if (signal?.aborted) throw signal.reason;
-							throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
-						}
-						buffer = concat(buffer, value);
-					}
-
-					const responseNonce = buffer.subarray(0, nonceLength);
-					const remainder = buffer.subarray(nonceLength);
+					const { bytes: responseNonce, remainder } = await readExact(reader, nonceLength, signal);
 
 					// Derive response keys
 					const { aeadKey, aeadNonce, aead } = await deriveResponseKeys(

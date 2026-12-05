@@ -49,7 +49,20 @@ export async function collectLimitedBody(
 	try {
 		for (;;) {
 			const { done, value } = await reader.read();
-			if (done) return concat(parts);
+			if (done) {
+				const only = parts[0];
+				// Single whole-buffer chunk: hand it over without copying
+				if (
+					parts.length === 1 &&
+					only !== undefined &&
+					only.buffer instanceof ArrayBuffer &&
+					only.byteOffset === 0 &&
+					only.byteLength === only.buffer.byteLength
+				) {
+					return only as Uint8Array<ArrayBuffer>;
+				}
+				return concat(parts);
+			}
 			const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
 			bytes += chunk.byteLength;
 			if (bytes > maxSize) {

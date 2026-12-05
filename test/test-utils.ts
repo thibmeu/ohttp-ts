@@ -11,6 +11,7 @@ import {
 	type ChunkedServerResponseContext,
 	recipientStates,
 } from "../src/server.js";
+import { concat } from "../src/utils.js";
 
 /** Buffer.slice() semantics without a Node dependency. */
 export class ViewSlicingBytes extends Uint8Array<ArrayBuffer> {
@@ -106,4 +107,29 @@ export function aeadOf(req: ChunkedServerRequestContext, res: ChunkedServerRespo
 		res.responseNonce,
 		CHUNKED_RESPONSE_LABEL,
 	);
+}
+
+/** A ReadableStream that emits `bytes` as a single chunk (if non-empty) then closes. */
+export function streamOfBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {
+	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			if (bytes.length > 0) controller.enqueue(bytes);
+			controller.close();
+		},
+	});
+}
+
+/** Collect a stream of byte chunks into one contiguous buffer, optionally prefixed. */
+export async function collectStream(
+	stream: ReadableStream<Uint8Array>,
+	prefix?: Uint8Array,
+): Promise<Uint8Array<ArrayBuffer>> {
+	const parts: Uint8Array[] = prefix === undefined ? [] : [prefix];
+	const reader = stream.getReader();
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		parts.push(value);
+	}
+	return concat(parts);
 }

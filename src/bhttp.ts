@@ -24,13 +24,18 @@ export function resolvePadding(value: Padding, maxMessageSize: number): Padding 
 			throw new RangeError("padding must return a safe integer >= size");
 		}
 		if (minimum > maxMessageSize)
-			throw new RangeError("minimum padded size exceeds maxMessageSize");
+			throw new RangeError(
+				"minimum padded size exceeds maxMessageSize (set padding: 0 or a lower floor)",
+			);
 		return value;
 	}
 	if (!Number.isSafeInteger(value) || value < 0) {
 		throw new RangeError(`padding must be a non-negative safe integer, got ${value}`);
 	}
-	if (value > maxMessageSize) throw new RangeError("minimum padded size exceeds maxMessageSize");
+	if (value > maxMessageSize)
+		throw new RangeError(
+			"minimum padded size exceeds maxMessageSize (set padding: 0 or a lower floor)",
+		);
 	return value;
 }
 

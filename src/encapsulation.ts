@@ -57,6 +57,10 @@ function encodeString(s: string): Uint8Array {
 	return textEncoder.encode(s);
 }
 
+const EMPTY = new Uint8Array(0);
+const KEY_INFO = /* @__PURE__ */ encodeString("key");
+const NONCE_INFO = /* @__PURE__ */ encodeString("nonce");
+
 /**
  * Optional crypto factories for OHTTP response encryption (RFC 9458 Section 4.4).
  *
@@ -131,6 +135,12 @@ function overrideImpl<T extends { readonly id: number }>(
 	throw new OHTTPError(OHTTPErrorCode.UnsupportedCipherSuite);
 }
 
+/** Resolved KDF and AEAD instances cached per suite. @internal */
+export interface ResolvedResponseCrypto {
+	readonly kdf: KdfImpl;
+	readonly aead: AeadImpl;
+}
+
 /**
  * Resolve the KDF and AEAD implementations used for response encryption.
  *
@@ -140,10 +150,10 @@ function overrideImpl<T extends { readonly id: number }>(
  * resolves to a different algorithm than the suite negotiated (an override may
  * swap the implementation, not the algorithm).
  */
-function resolveResponseCrypto(
+export function resolveResponseCrypto(
 	suite: CipherSuite,
 	responseCrypto?: ResponseCrypto,
-): { kdf: KdfImpl; aead: AeadImpl } {
+): ResolvedResponseCrypto {
 	const kdf =
 		responseCrypto?.kdf === undefined
 			? kdfFactory(suite.KDF.id)?.()
@@ -159,11 +169,7 @@ function resolveResponseCrypto(
 }
 
 /**
- * Reject crypto this side cannot resolve for every suite it serves
- *
- * The suites and the override are both known at construction, so a gateway that
- * adds an AEAD and forgets its factory should fail there rather than on the
- * first request picking the new pair, after it has already decrypted.
+ * Resolve and validate response crypto for every suite served.
  *
  * @internal
  * @throws OHTTPError UnsupportedCipherSuite
@@ -171,10 +177,12 @@ function resolveResponseCrypto(
 export function assertResponseCrypto(
 	suites: readonly CipherSuite[],
 	responseCrypto?: ResponseCrypto,
-): void {
+	cache = new Map<CipherSuite, ResolvedResponseCrypto>(),
+): Map<CipherSuite, ResolvedResponseCrypto> {
 	for (const suite of suites) {
-		resolveResponseCrypto(suite, responseCrypto);
+		cache.set(suite, resolveResponseCrypto(suite, responseCrypto));
 	}
+	return cache;
 }
 
 /**
@@ -351,13 +359,18 @@ export async function encapsulateRequest(
 	// Build info string
 	const info = buildRequestInfo(keyConfig.keyId, keyConfig.kemId, kdfId, aeadId, label);
 
-	// Setup sender context
-	const { encapsulatedSecret: enc, ctx: senderContext } = await suite.SetupSender(publicKey, {
-		info,
-	});
-
-	// Encrypt the request
-	const ciphertext = await senderContext.Seal(request);
+	// Setup sender context and encrypt the request
+	let enc: Uint8Array;
+	let senderContext: SenderContext;
+	let ciphertext: Uint8Array;
+	try {
+		({ encapsulatedSecret: enc, ctx: senderContext } = await suite.SetupSender(publicKey, {
+			info,
+		}));
+		ciphertext = await senderContext.Seal(request);
+	} catch {
+		throw new OHTTPError(OHTTPErrorCode.EncryptionFailed);
+	}
 
 	// Build the encapsulated request
 	const header = buildRequestHeader(keyConfig.keyId, keyConfig.kemId, kdfId, aeadId);
@@ -376,7 +389,7 @@ export async function encapsulateRequest(
  */
 export async function decapsulateRequest(
 	encapsulatedRequest: Uint8Array,
-	keyConfigs: readonly KeyConfigWithPrivate[],
+	keyConfigs: readonly KeyConfigWithPrivate[] | ReadonlyMap<number, KeyConfigWithPrivate>,
 	label: string = DEFAULT_REQUEST_LABEL,
 	maxMessageSize = Number.MAX_SAFE_INTEGER,
 ): Promise<ServerEncapsulationContext> {
@@ -387,7 +400,10 @@ export async function decapsulateRequest(
 	}
 
 	// Find the matching key config
-	const keyConfig = keyConfigs.find((k) => k.keyId === header.keyId);
+	const keyConfig =
+		keyConfigs instanceof Map
+			? keyConfigs.get(header.keyId)
+			: (keyConfigs as readonly KeyConfigWithPrivate[]).find((k) => k.keyId === header.keyId);
 	if (keyConfig === undefined) {
 		throw new OHTTPError(OHTTPErrorCode.UnknownKeyId);
 	}
@@ -442,7 +458,7 @@ export async function encapsulateResponse(
 	response: Uint8Array,
 	responseNonce: Uint8Array,
 	label: string = DEFAULT_RESPONSE_LABEL,
-	responseCrypto?: ResponseCrypto,
+	responseCrypto?: ResolvedResponseCrypto,
 ): Promise<Uint8Array<ArrayBuffer>> {
 	const { recipientContext, enc, suite } = serverContext;
 
@@ -461,7 +477,12 @@ export async function encapsulateResponse(
 	);
 
 	// Encrypt response using raw AEAD
-	const ct = await aead.Seal(aeadKey, aeadNonce, new Uint8Array(0), response);
+	let ct: Uint8Array;
+	try {
+		ct = await aead.Seal(aeadKey, aeadNonce, EMPTY, response);
+	} catch {
+		throw new OHTTPError(OHTTPErrorCode.EncryptionFailed);
+	}
 
 	// Return nonce + ciphertext
 	return concat(responseNonce, ct);
@@ -474,7 +495,7 @@ export async function decapsulateResponse(
 	clientContext: Pick<ClientEncapsulationContext, "senderContext" | "enc" | "suite">,
 	encapsulatedResponse: Uint8Array,
 	label: string = DEFAULT_RESPONSE_LABEL,
-	responseCrypto?: ResponseCrypto,
+	responseCrypto?: ResolvedResponseCrypto,
 ): Promise<Uint8Array<ArrayBuffer>> {
 	const { senderContext, enc, suite } = clientContext;
 
@@ -498,7 +519,7 @@ export async function decapsulateResponse(
 
 	// Decrypt response
 	try {
-		return asOwnedBytes(await aead.Open(aeadKey, aeadNonce, new Uint8Array(0), ciphertext));
+		return asOwnedBytes(await aead.Open(aeadKey, aeadNonce, EMPTY, ciphertext));
 	} catch {
 		throw new OHTTPError(OHTTPErrorCode.DecryptionFailed);
 	}
@@ -518,7 +539,7 @@ export async function deriveResponseKeys(
 	enc: Uint8Array,
 	responseNonce: Uint8Array,
 	label: string,
-	responseCrypto?: ResponseCrypto,
+	responseCrypto?: ResolvedResponseCrypto,
 ): Promise<{ aeadKey: Uint8Array; aeadNonce: Uint8Array; aead: AeadImpl }> {
 	const nonceLength = getResponseNonceLength(suite);
 
@@ -528,11 +549,13 @@ export async function deriveResponseKeys(
 	// salt = concat(enc, response_nonce)
 	const salt = concat(enc, responseNonce);
 
-	// Derive PRK and expand to key/nonce
-	const { kdf, aead } = resolveResponseCrypto(suite, responseCrypto);
+	// Derive PRK and expand key and nonce in parallel (hpke deduplicates the PRK import)
+	const { kdf, aead } = responseCrypto ?? resolveResponseCrypto(suite);
 	const prk = await kdf.Extract(salt, secret);
-	const aeadKey = await kdf.Expand(prk, encodeString("key"), suite.AEAD.Nk);
-	const aeadNonce = await kdf.Expand(prk, encodeString("nonce"), suite.AEAD.Nn);
+	const [aeadKey, aeadNonce] = await Promise.all([
+		kdf.Expand(prk, KEY_INFO, suite.AEAD.Nk),
+		kdf.Expand(prk, NONCE_INFO, suite.AEAD.Nn),
+	]);
 
 	return { aeadKey, aeadNonce, aead };
 }
@@ -568,8 +591,12 @@ export async function sealResponseChunk(
 	isFinal: boolean,
 ): Promise<Uint8Array<ArrayBuffer>> {
 	const chunkNonce = computeChunkNonce(baseNonce, counter);
-	const aad = isFinal ? FINAL_CHUNK_AAD : new Uint8Array(0);
-	return asOwnedBytes(await aead.Seal(aeadKey, chunkNonce, aad, chunk));
+	const aad = isFinal ? FINAL_CHUNK_AAD : EMPTY;
+	try {
+		return asOwnedBytes(await aead.Seal(aeadKey, chunkNonce, aad, chunk));
+	} catch {
+		throw new OHTTPError(OHTTPErrorCode.EncryptionFailed);
+	}
 }
 
 /**
@@ -584,7 +611,7 @@ export async function openResponseChunk(
 	isFinal: boolean,
 ): Promise<Uint8Array<ArrayBuffer>> {
 	const chunkNonce = computeChunkNonce(baseNonce, counter);
-	const aad = isFinal ? FINAL_CHUNK_AAD : new Uint8Array(0);
+	const aad = isFinal ? FINAL_CHUNK_AAD : EMPTY;
 	try {
 		return asOwnedBytes(await aead.Open(aeadKey, chunkNonce, aad, ciphertext));
 	} catch {

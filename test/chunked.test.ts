@@ -40,9 +40,8 @@ import {
 	serializeKeyConfig,
 } from "../src/keyConfig.js";
 import { ChunkedOHTTPServer } from "../src/server.js";
-import { collectStream } from "../src/streaming.js";
 import { concat } from "../src/utils.js";
-import { hex, hpkeOf, supportsChaCha20Poly1305, toHex } from "./test-utils.js";
+import { collectStream, hex, hpkeOf, supportsChaCha20Poly1305, toHex } from "./test-utils.js";
 import chunkedVectors from "./vectors/chunked-ohttp-08.json";
 
 describe("chunk framing", () => {
@@ -2202,14 +2201,18 @@ describe("chunked HTTP padding", () => {
 		const aborted = await client.encapsulateRequest(new Request("https://example.com/"), {
 			signal,
 		});
-		await expect(collectStream(aborted.init.body)).rejects.toBe(reason);
+		await expect((aborted.init.body as ReadableStream<Uint8Array>).getReader().read()).rejects.toBe(
+			reason,
+		);
 
 		const { init } = await client.encapsulateRequest(new Request("https://example.com/"));
 		const { context } = await server.decapsulateRequest(
 			new Request("https://gateway.example/", init),
 		);
 		const response = await context.encapsulateResponse(new Response("hello"), { signal });
-		await expect(collectStream(response.body as ReadableStream<Uint8Array>)).rejects.toBe(reason);
+		await expect((response.body as ReadableStream<Uint8Array>).getReader().read()).rejects.toBe(
+			reason,
+		);
 	});
 
 	it("should authenticate padding-only final frames before completing HTTP bodies", async () => {
@@ -2415,4 +2418,90 @@ describe("time to first byte", () => {
 		},
 		2_000,
 	);
+
+	it("rejects non-200 outer chunked responses and unknown keyId on the first 7 bytes", async () => {
+		const suite = new CipherSuite(KEM_DHKEM_X25519_HKDF_SHA256, KDF_HKDF_SHA256, AEAD_AES_128_GCM);
+		const keyConfig = await generateKeyConfig(suite, 1);
+		const client = new ChunkedOHTTPClient(suite, parseKeyConfig(serializeKeyConfig(keyConfig)));
+		const server = new ChunkedOHTTPServer([keyConfig]);
+
+		const { context } = await client.encapsulateRequest(new Request("https://example.com/"));
+		const resCancel = vi.fn();
+		await expect(
+			context.decapsulateResponse(
+				new Response(new ReadableStream({ cancel: resCancel }), {
+					status: 400,
+					headers: { "Content-Type": MediaType.CHUNKED_RESPONSE },
+				}),
+			),
+		).rejects.toThrow(expect.objectContaining({ code: OHTTPErrorCode.InvalidMessage }));
+		expect(resCancel).toHaveBeenCalled();
+
+		const reqCancel = vi.fn();
+		const req = new Request("https://gateway.example/", {
+			method: "POST",
+			headers: { "Content-Type": MediaType.CHUNKED_REQUEST },
+			body: new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(
+						new Uint8Array([
+							99,
+							KemId.MLKEM1024_P384 >> 8,
+							KemId.MLKEM1024_P384 & 0xff,
+							0,
+							KdfId.HKDF_SHA256,
+							0,
+							AeadId.AES_128_GCM,
+						]),
+					);
+				},
+				cancel: reqCancel,
+			}),
+			duplex: "half",
+		} as RequestInit);
+		await expect(server.decapsulateRequest(req)).rejects.toThrow(
+			expect.objectContaining({ code: OHTTPErrorCode.UnknownKeyId }),
+		);
+		expect(reqCancel).toHaveBeenCalled();
+	});
+
+	it("cancels and unlocks streaming bodies when chunked crypto setup fails", async () => {
+		const suite = new CipherSuite(KEM_DHKEM_X25519_HKDF_SHA256, KDF_HKDF_SHA256, AEAD_AES_128_GCM);
+		const keyConfig = await generateKeyConfig(suite, 1);
+
+		const reqCancel = vi.fn();
+		const reqBody = new ReadableStream<Uint8Array>({ cancel: reqCancel });
+		const failingClient = new ChunkedOHTTPClient(suite, keyConfig);
+		vi.spyOn(suite, "SetupSender").mockRejectedValueOnce(new Error("boom"));
+		await expect(
+			failingClient.encapsulateRequest(
+				new Request("https://example.com/", {
+					method: "POST",
+					body: reqBody,
+					duplex: "half",
+				} as RequestInit),
+			),
+		).rejects.toThrow(expect.objectContaining({ code: OHTTPErrorCode.EncryptionFailed }));
+		expect(reqCancel).toHaveBeenCalled();
+		expect(reqBody.locked).toBe(false);
+
+		const client = new ChunkedOHTTPClient(suite, keyConfig);
+		const server = new ChunkedOHTTPServer([keyConfig], {
+			responseCrypto: {
+				kdf: () => ({
+					...KDF_HKDF_SHA256(),
+					Extract: () => Promise.reject(new Error("kdf boom")),
+				}),
+			},
+		});
+		const { init } = await client.encapsulateRequest(new Request("https://example.com/"));
+		const { context } = await server.decapsulateRequest(
+			new Request("https://gateway.example/", init),
+		);
+		const resCancel = vi.fn();
+		const resBody = new ReadableStream<Uint8Array>({ cancel: resCancel });
+		await expect(context.encapsulateResponse(new Response(resBody))).rejects.toThrow("kdf boom");
+		expect(resCancel).toHaveBeenCalled();
+		expect(resBody.locked).toBe(false);
+	});
 });

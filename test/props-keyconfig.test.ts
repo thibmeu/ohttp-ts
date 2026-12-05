@@ -610,7 +610,7 @@ function dropUnknownPairs(record: Uint8Array, parsed: KeyConfig): Uint8Array {
 
 /** True when `bytes` is a structurally intact record naming only algorithms we lack. */
 function onlyAlgorithmsUnsupported(bytes: Uint8Array): boolean {
-	if (bytes.length < 7) return false;
+	if (bytes.length < 9) return false;
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
 	const kemId = view.getUint16(1);

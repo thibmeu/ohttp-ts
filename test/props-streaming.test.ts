@@ -22,13 +22,11 @@ import { OHTTPError, OHTTPErrorCode } from "../src/errors.js";
 import { generateKeyConfig } from "../src/keyConfig.js";
 import { ChunkedOHTTPServer } from "../src/server.js";
 import {
-	collectStream,
 	createChunkerTransform,
 	createRequestDecryptTransform,
 	createRequestEncryptTransform,
 	createResponseDecryptTransform,
 	createResponseEncryptTransform,
-	streamOfBytes,
 } from "../src/streaming.js";
 import { concat } from "../src/utils.js";
 import {
@@ -38,7 +36,7 @@ import {
 	splitAt,
 	splitPointsArb,
 } from "./props-helpers.js";
-import { aeadOf, hpkeOf } from "./test-utils.js";
+import { aeadOf, collectStream, hpkeOf, streamOfBytes } from "./test-utils.js";
 
 // ============================================================================
 // Shared fixtures - built once and reused across every property run below.

@@ -779,7 +779,7 @@ describe("OHTTP Request/Response API", () => {
 		await expect(server.decapsulateRequest(badRequest)).rejects.toThrow(OHTTPError);
 	});
 
-	it("rejects response with wrong content-type", async () => {
+	it("rejects response with wrong content-type or status", async () => {
 		const suite = new CipherSuite(KEM_DHKEM_X25519_HKDF_SHA256, KDF_HKDF_SHA256, AEAD_AES_128_GCM);
 
 		const serverKeyConfig = await generateKeyConfig(suite, 1);
@@ -794,14 +794,16 @@ describe("OHTTP Request/Response API", () => {
 		const httpRequest = new Request("https://target.example.com/", { method: "GET" });
 		const { context } = await client.encapsulateRequest(httpRequest);
 
-		// Response with wrong content-type; its body must be released, not left open
-		const cancel = vi.fn();
-		const badResponse = new Response(new ReadableStream({ cancel }), {
-			headers: { "Content-Type": "text/plain" },
-		});
-
-		await expect(context.decapsulateResponse(badResponse)).rejects.toThrow(OHTTPError);
-		expect(cancel).toHaveBeenCalled();
+		// Wrong content-type or non-200 status must reject and release the body
+		for (const init of [
+			{ status: 200, headers: { "Content-Type": "text/plain" } },
+			{ status: 400, headers: { "Content-Type": MediaType.RESPONSE } },
+		]) {
+			const cancel = vi.fn();
+			const badResponse = new Response(new ReadableStream({ cancel }), init);
+			await expect(context.decapsulateResponse(badResponse)).rejects.toThrow(OHTTPError);
+			expect(cancel).toHaveBeenCalled();
+		}
 	});
 
 	it("reports malformed inner bhttp as InvalidMessage", async () => {

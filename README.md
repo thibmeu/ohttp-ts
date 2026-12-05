@@ -180,7 +180,10 @@ add wire overhead.
 Set `padding: 0` to disable outgoing padding, use a positive safe integer to round
 to a byte multiple, or pass a function returning a padded total. Function results
 must be safe integers at least as large as the input and must never decrease as
-input grows. Exported `padme` and `padmeWithFloor` help compose policies.
+input grows. Exported `padme` and `padmeWithFloor` help compose policies. In
+chunked HTTP mode, non-zero padding coalesces writes into 16 KiB frames so frame
+sizes hide write boundaries; pass `padding: 0` for interactive streams (such as
+SSE or token streams) that need each write flushed immediately.
 
 `maxMessageSize` includes padding on send and receive. Constructors throw `RangeError`
 if `policy(1)` (or a numeric multiple) exceeds the limit. Larger messages that exceed
@@ -254,7 +257,7 @@ for await (const chunk of finalResponse.body!) {
 }
 ```
 
-**Note**: Request/Response bodies stream through without full buffering. Only the BHTTP preamble (method/status, headers) is buffered before the body can flow.
+**Note**: Request/Response bodies stream through without full buffering. Only the BHTTP preamble (method/status, headers) is buffered before the body can flow when `padding: 0`; with the default padding policy, writes coalesce into 16 KiB frames.
 
 For the low-level bytes API, see [`examples/chunked.example.ts`](examples/chunked.example.ts).
 
@@ -371,6 +374,7 @@ try {
   const { request, context } = await gateway.decapsulateRequest(ohttpRequest);
   // The client chooses the URL. Check its origin and do not follow redirects.
   if (new URL(request.url).origin !== "https://example.com") {
+    await request.body?.cancel();
     return await context.encapsulateResponse(new Response(null, { status: 403 }));
   }
   const response = await fetch(request, { redirect: "manual" }).catch(

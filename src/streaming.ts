@@ -9,21 +9,42 @@ import type { AEAD as AeadImpl, RecipientContext, SenderContext } from "hpke";
 import { decode as decodeVarint, encode as encodeVarint } from "quicvarint";
 import {
 	AEAD_TAG_SIZE,
+	DEFAULT_MAX_CHUNK_SIZE,
 	DEFAULT_MAX_CHUNKED_OHTTP_MESSAGE_SIZE,
 	DEFAULT_MAX_FRAME_SIZE,
 } from "./constants.ts";
 import { FINAL_CHUNK_AAD, openResponseChunk, sealResponseChunk } from "./encapsulation.ts";
 import { OHTTPError, OHTTPErrorCode } from "./errors.ts";
-import { concat, createChunkBudget } from "./utils.ts";
+import { parseFramedChunk } from "./framing.ts";
+import { asOwnedBytes, concat, createChunkBudget } from "./utils.ts";
 
-/** A ReadableStream that emits `bytes` as a single chunk (if non-empty) then closes. */
-export function streamOfBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {
-	return new ReadableStream<Uint8Array>({
-		start(controller) {
-			if (bytes.length > 0) controller.enqueue(bytes);
-			controller.close();
-		},
-	});
+/** Read exactly `length` bytes from `reader`, returning them and any zero-copy remainder. */
+export async function readExact(
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+	length: number,
+	signal?: AbortSignal,
+	prefix: Uint8Array = EMPTY,
+): Promise<{ readonly bytes: Uint8Array; readonly remainder: Uint8Array }> {
+	if (prefix.length >= length) {
+		return { bytes: prefix.subarray(0, length), remainder: prefix.subarray(length) };
+	}
+	const bytes = new Uint8Array(length);
+	bytes.set(prefix, 0);
+	let filled = prefix.length;
+	while (filled < length) {
+		const { done, value } = await reader.read();
+		if (done) {
+			if (signal?.aborted) throw signal.reason;
+			throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
+		}
+		const take = Math.min(value.length, length - filled);
+		bytes.set(value.subarray(0, take), filled);
+		filled += take;
+		if (filled === length) {
+			return { bytes, remainder: value.subarray(take) };
+		}
+	}
+	return { bytes, remainder: EMPTY };
 }
 
 /** Continue an existing reader, optionally emitting already-read bytes first. */
@@ -35,6 +56,7 @@ export function streamFromReader(
 ): ReadableStream<Uint8Array> {
 	let first = prefix;
 	let released = false;
+	let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
 	function release() {
 		if (released) return;
 		released = true;
@@ -42,39 +64,53 @@ export function streamFromReader(
 		reader.releaseLock();
 	}
 	function abort() {
+		streamController?.error(signal?.reason);
 		void reader
 			.cancel(signal?.reason)
 			.catch(() => {})
 			.finally(release);
 	}
-	if (signal?.aborted) abort();
-	else signal?.addEventListener("abort", abort, { once: true });
 
 	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			streamController = controller;
+			if (signal?.aborted) abort();
+			else signal?.addEventListener("abort", abort, { once: true });
+		},
+
 		async pull(controller) {
-			if (signal?.aborted) throw signal.reason;
+			if (signal?.aborted) return;
 			if (first.length > 0) {
 				controller.enqueue(first);
 				first = EMPTY;
 				return;
 			}
 
+			let done: boolean;
+			let value: Uint8Array | undefined;
 			try {
-				const { done, value } = await reader.read();
-				if (!done) {
-					controller.enqueue(value);
+				({ done, value } = await reader.read());
+			} catch (error) {
+				if (signal?.aborted) {
+					release();
 					return;
 				}
-				if (signal?.aborted) throw signal.reason;
-				release();
-				controller.close();
-			} catch (error) {
 				try {
-					await reader?.cancel(error);
+					await reader.cancel(error);
 				} catch {}
 				release();
 				throw mapError(error);
 			}
+			if (signal?.aborted) {
+				release();
+				return;
+			}
+			if (!done && value !== undefined) {
+				controller.enqueue(value);
+				return;
+			}
+			release();
+			controller.close();
 		},
 
 		async cancel(reason) {
@@ -93,25 +129,6 @@ export function mapStreamErrors(
 	mapError: (error: unknown) => unknown,
 ): ReadableStream<Uint8Array> {
 	return streamFromReader(stream.getReader(), EMPTY, undefined, mapError);
-}
-
-/**
- * Collect a stream of byte chunks into one contiguous buffer, optionally
- * prefixed. Passing `prefix` here rather than concatenating afterwards keeps
- * the whole payload to a single copy.
- */
-export async function collectStream(
-	stream: ReadableStream<Uint8Array>,
-	prefix?: Uint8Array,
-): Promise<Uint8Array<ArrayBuffer>> {
-	const parts: Uint8Array[] = prefix === undefined ? [] : [prefix];
-	const reader = stream.getReader();
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		parts.push(value);
-	}
-	return concat(parts);
 }
 
 const EMPTY = new Uint8Array(0);
@@ -270,6 +287,7 @@ class StreamBuffer {
 				break;
 			}
 			rem -= avail;
+			this.#chunks[this.#head] = EMPTY;
 			this.#head++;
 			this.#headOff = 0;
 		}
@@ -493,6 +511,92 @@ export function createResponseDecryptTransform(
 	return createFramedDecryptTransform((ciphertext, isFinal) => {
 		return openResponseChunk(aead, aeadKey, baseNonce, counter++, ciphertext, isFinal);
 	}, maxMessageSize);
+}
+
+export async function openFramedBytes(
+	data: Uint8Array,
+	openFrame: (ciphertext: Uint8Array, isFinal: boolean, counter: number) => Promise<Uint8Array>,
+	maxMessageSize: number,
+	parallel: boolean,
+): Promise<Uint8Array<ArrayBuffer>> {
+	const claim = createChunkBudget(maxMessageSize);
+	const frames: Array<{ readonly ciphertext: Uint8Array; readonly isFinal: boolean }> = [];
+	let offset = 0;
+	let finished = false;
+	while (!finished) {
+		const parsed = parseFramedChunk(data.subarray(offset), { endOfStream: true });
+		if (parsed === undefined) throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
+		if (parsed.ciphertext.length < AEAD_TAG_SIZE) {
+			throw new OHTTPError(OHTTPErrorCode.DecryptionFailed);
+		}
+		claim(parsed.ciphertext.length - AEAD_TAG_SIZE, parsed.isFinal);
+		frames.push({ ciphertext: parsed.ciphertext, isFinal: parsed.isFinal });
+		offset += parsed.bytesConsumed;
+		finished = parsed.isFinal;
+	}
+	if (frames.length === 1) {
+		const only = frames[0] as { readonly ciphertext: Uint8Array; readonly isFinal: boolean };
+		return asOwnedBytes(await openFrame(only.ciphertext, only.isFinal, 0));
+	}
+	const parts: Uint8Array[] = [];
+	if (!parallel) {
+		for (let i = 0; i < frames.length; i++) {
+			const frame = frames[i] as { readonly ciphertext: Uint8Array; readonly isFinal: boolean };
+			parts.push(await openFrame(frame.ciphertext, frame.isFinal, i));
+		}
+		return concat(parts);
+	}
+	for (let i = 0; i < frames.length; i += AEAD_PIPELINE_DEPTH) {
+		const end = Math.min(i + AEAD_PIPELINE_DEPTH, frames.length);
+		const pending: Promise<Uint8Array>[] = [];
+		for (let j = i; j < end; j++) {
+			const frame = frames[j] as { readonly ciphertext: Uint8Array; readonly isFinal: boolean };
+			pending.push(openFrame(frame.ciphertext, frame.isFinal, j));
+		}
+		parts.push(...(await Promise.all(pending)));
+	}
+	return concat(parts);
+}
+
+export async function sealFramedResponseBytes(
+	response: Uint8Array,
+	responseNonce: Uint8Array,
+	aead: AeadImpl,
+	aeadKey: Uint8Array,
+	aeadNonce: Uint8Array,
+): Promise<Uint8Array<ArrayBuffer>> {
+	const parts: Uint8Array[] = [responseNonce];
+	if (response.length === 0) {
+		const ct = await sealResponseChunk(aead, aeadKey, aeadNonce, 0, response, true);
+		parts.push(encodeVarint(0), ct);
+		return concat(parts);
+	}
+	const count = Math.ceil(response.length / DEFAULT_MAX_CHUNK_SIZE);
+	for (let i = 0; i < count; i += AEAD_PIPELINE_DEPTH) {
+		const endBatch = Math.min(i + AEAD_PIPELINE_DEPTH, count);
+		const pending: Promise<Uint8Array<ArrayBuffer>>[] = [];
+		for (let j = i; j < endBatch; j++) {
+			const start = j * DEFAULT_MAX_CHUNK_SIZE;
+			const end = Math.min(start + DEFAULT_MAX_CHUNK_SIZE, response.length);
+			pending.push(
+				sealResponseChunk(
+					aead,
+					aeadKey,
+					aeadNonce,
+					j,
+					response.subarray(start, end),
+					j === count - 1,
+				),
+			);
+		}
+		const sealed = await Promise.all(pending);
+		for (let j = 0; j < sealed.length; j++) {
+			const ct = sealed[j] as Uint8Array<ArrayBuffer>;
+			const isFinal = i + j === count - 1;
+			parts.push(encodeVarint(isFinal ? 0 : ct.length), ct);
+		}
+	}
+	return concat(parts);
 }
 
 /**

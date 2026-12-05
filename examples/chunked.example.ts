@@ -10,7 +10,6 @@ async function setup() {
 	const suite = new CipherSuite(KEM_DHKEM_X25519_HKDF_SHA256, KDF_HKDF_SHA256, AEAD_AES_128_GCM);
 	const keyConfig = await KeyConfig.generate(suite, 0x01);
 
-	// Use custom chunk size for demonstration
 	const gateway = new ChunkedOHTTPServer([keyConfig]);
 	const client = new ChunkedOHTTPClient(suite, keyConfig);
 
@@ -30,9 +29,7 @@ export async function chunkedOHTTP(): Promise<boolean> {
 	//   |          Relay Request      |                             |
 	//   |   [+ Encapsulated Request   |                             |
 	//   |           (chunk 1 ... N) ] |                             |
-	const request = new TextEncoder().encode(
-		`POST /upload HTTP/1.1\r\n\r\n${"X".repeat(200)}`, // Large enough to chunk
-	);
+	const request = new TextEncoder().encode(`POST /upload HTTP/1.1\r\n\r\n${"X".repeat(200)}`);
 	const { encapsulatedRequest, context } = await client.encapsulate(request);
 	//   +---------------------------->|       Gateway Request       |
 	//   |                             |   [+ Encapsulated Request   |
@@ -45,9 +42,7 @@ export async function chunkedOHTTP(): Promise<boolean> {
 	//   |                             |        Gateway Response     |
 	//   |                             |  [+ Encapsulated Response   |
 	//   |                             |           (chunk 1 ... M) ] |
-	const response = new TextEncoder().encode(
-		`HTTP/1.1 200 OK\r\n\r\n${"Y".repeat(150)}`, // Large enough to chunk
-	);
+	const response = new TextEncoder().encode(`HTTP/1.1 200 OK\r\n\r\n${"Y".repeat(150)}`);
 	const encapsulatedResponse = await gatewayContext.encryptResponse(response);
 	//   |        Relay Response       |<----------------------------+
 	//   |  [+ Encapsulated Response   |                             |

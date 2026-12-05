@@ -32,12 +32,14 @@ import {
 	getResponseNonceLength,
 	parseRequestHeader,
 	REQUEST_HEADER_SIZE,
+	type ResolvedResponseCrypto,
 	type ResponseCrypto,
 	sealResponseChunk,
 } from "./encapsulation.ts";
 import { OHTTPError, OHTTPErrorCode } from "./errors.ts";
 import { INCREMENTAL_HEADER } from "./incremental.ts";
 import {
+	isValidKemId,
 	isValidKeyId,
 	type KeyConfigWithPrivate,
 	resolveSuites,
@@ -46,14 +48,15 @@ import {
 	symmetricAlgorithmsOf,
 } from "./keyConfig.ts";
 import {
-	collectStream,
 	createChunkerTransform,
 	createRequestDecryptTransform,
 	createResponseEncryptTransform,
 	mapStreamErrors,
+	openFramedBytes,
+	readExact,
 	type StreamOperationOptions,
+	sealFramedResponseBytes,
 	streamFromReader,
-	streamOfBytes,
 } from "./streaming.ts";
 import {
 	asOwnedBytes,
@@ -91,6 +94,10 @@ export interface ChunkedOHTTPServerOptions {
 	/**
 	 * Outgoing BHTTP byte multiple (0 disables padding), or a nondecreasing function
 	 * returning a safe integer >= the unpadded size. HTTP helpers only.
+	 *
+	 * Non-zero padding coalesces writes into 16 KiB frames so frame sizes hide
+	 * write boundaries; pass `0` to flush each write immediately (e.g. SSE or
+	 * token streams).
 	 * @default max(1024, padme(size))
 	 */
 	readonly padding?: Padding;
@@ -224,34 +231,37 @@ export interface ChunkedHttpServerContext {
  */
 function validateKeyConfigs(
 	keyConfigs: readonly KeyConfigWithPrivate[],
-): readonly KeyConfigWithPrivate[] {
+): ReadonlyMap<number, KeyConfigWithPrivate> {
 	if (keyConfigs.length === 0) {
 		throw new OHTTPError(OHTTPErrorCode.InvalidKeyConfig);
 	}
-	if (new Set(keyConfigs.map((k) => k.keyId)).size !== keyConfigs.length) {
-		throw new OHTTPError(OHTTPErrorCode.InvalidKeyConfig);
-	}
-	return keyConfigs.map((config) => {
+	const byId = new Map<number, KeyConfigWithPrivate>();
+	for (const config of keyConfigs) {
 		const suites = resolveSuites(config.suites);
 		if (
 			!isValidKeyId(config.keyId) ||
+			byId.has(config.keyId) ||
 			config.kemId !== suites[0].KEM.id ||
 			!sameAlgorithms(config.symmetricAlgorithms, symmetricAlgorithmsOf(suites))
 		) {
 			throw new OHTTPError(OHTTPErrorCode.InvalidKeyConfig);
 		}
-		return { ...config, suites, keyPair: { ...config.keyPair } };
-	});
+		if (!isValidKemId(config.kemId)) {
+			throw new OHTTPError(OHTTPErrorCode.UnsupportedCipherSuite);
+		}
+		byId.set(config.keyId, { ...config, suites, keyPair: { ...config.keyPair } });
+	}
+	return byId;
 }
 
 /**
  * OHTTP Server (Gateway) for decapsulating requests
  */
 export class OHTTPServer {
-	readonly #keyConfigs: readonly KeyConfigWithPrivate[];
+	readonly #keyConfigs: ReadonlyMap<number, KeyConfigWithPrivate>;
 	readonly #requestLabel: string;
 	readonly #responseLabel: string;
-	readonly #responseCrypto: ResponseCrypto | undefined;
+	readonly #responseCrypto: Map<CipherSuite, ResolvedResponseCrypto>;
 	readonly #maxEncapsulatedRequestSize: number;
 	readonly maxMessageSize: number;
 	readonly #padding: Padding;
@@ -263,24 +273,24 @@ export class OHTTPServer {
 	 * @param options - Optional configuration
 	 */
 	constructor(keyConfigs: readonly KeyConfigWithPrivate[], options: OHTTPServerOptions = {}) {
-		// Validation runs once, so the server keeps its own array and its own suite
+		// Validation runs once, so the server keeps its own map and its own suite
 		// lists rather than whatever the caller may change afterwards.
 		this.#keyConfigs = validateKeyConfigs(keyConfigs);
-		for (const config of this.#keyConfigs) {
-			assertResponseCrypto(config.suites, options.responseCrypto);
+		const responseCrypto = new Map<CipherSuite, ResolvedResponseCrypto>();
+		let maxEncLength = 0;
+		for (const config of this.#keyConfigs.values()) {
+			assertResponseCrypto(config.suites, options.responseCrypto, responseCrypto);
+			maxEncLength = Math.max(maxEncLength, getEncLength(config.kemId));
 		}
+		this.#responseCrypto = responseCrypto;
 		this.#requestLabel = options.requestLabel ?? DEFAULT_REQUEST_LABEL;
 		this.#responseLabel = options.responseLabel ?? DEFAULT_RESPONSE_LABEL;
-		this.#responseCrypto = options.responseCrypto;
 		this.maxMessageSize = resolveMaxMessageSize(
 			options.maxMessageSize ?? DEFAULT_MAX_OHTTP_MESSAGE_SIZE,
 		);
 		this.#padding = resolvePadding(options.padding ?? DEFAULT_PADDING, this.maxMessageSize);
 		this.#maxEncapsulatedRequestSize =
-			this.maxMessageSize +
-			REQUEST_HEADER_SIZE +
-			Math.max(...this.#keyConfigs.map(({ kemId }) => getEncLength(kemId))) +
-			AEAD_TAG_SIZE;
+			this.maxMessageSize + REQUEST_HEADER_SIZE + maxEncLength + AEAD_TAG_SIZE;
 	}
 
 	/**
@@ -302,7 +312,7 @@ export class OHTTPServer {
 		const responseState = { recipientContext, enc, suite };
 
 		const responseLabel = this.#responseLabel;
-		const responseCrypto = this.#responseCrypto;
+		const responseCrypto = this.#responseCrypto.get(suite);
 		const maxMessageSize = this.maxMessageSize;
 		const context: ServerContext = {
 			async encryptResponse(response: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
@@ -396,10 +406,10 @@ export class OHTTPServer {
  * Chunked OHTTP Server for streaming requests/responses (draft-ietf-ohai-chunked-ohttp-08)
  */
 export class ChunkedOHTTPServer {
-	readonly #keyConfigs: readonly KeyConfigWithPrivate[];
+	readonly #keyConfigs: ReadonlyMap<number, KeyConfigWithPrivate>;
 	readonly #requestLabel: string;
 	readonly #responseLabel: string;
-	readonly #responseCrypto: ResponseCrypto | undefined;
+	readonly #responseCrypto: Map<CipherSuite, ResolvedResponseCrypto>;
 	readonly maxMessageSize: number;
 	readonly #padding: Padding;
 
@@ -413,15 +423,16 @@ export class ChunkedOHTTPServer {
 		keyConfigs: readonly KeyConfigWithPrivate[],
 		options: ChunkedOHTTPServerOptions = {},
 	) {
-		// Validation runs once, so the server keeps its own array and its own suite
+		// Validation runs once, so the server keeps its own map and its own suite
 		// lists rather than whatever the caller may change afterwards.
 		this.#keyConfigs = validateKeyConfigs(keyConfigs);
-		for (const config of this.#keyConfigs) {
-			assertResponseCrypto(config.suites, options.responseCrypto);
+		const responseCrypto = new Map<CipherSuite, ResolvedResponseCrypto>();
+		for (const config of this.#keyConfigs.values()) {
+			assertResponseCrypto(config.suites, options.responseCrypto, responseCrypto);
 		}
+		this.#responseCrypto = responseCrypto;
 		this.#requestLabel = options.requestLabel ?? CHUNKED_REQUEST_LABEL;
 		this.#responseLabel = options.responseLabel ?? CHUNKED_RESPONSE_LABEL;
-		this.#responseCrypto = options.responseCrypto;
 		this.maxMessageSize = resolveMaxMessageSize(options.maxMessageSize);
 		this.#padding = resolvePadding(options.padding ?? DEFAULT_PADDING, this.maxMessageSize);
 	}
@@ -438,7 +449,7 @@ export class ChunkedOHTTPServer {
 		const { header, offset } = parseRequestHeader(encapsulatedHeader);
 
 		// Find matching key config
-		const keyConfig = this.#keyConfigs.find((k) => k.keyId === header.keyId);
+		const keyConfig = this.#keyConfigs.get(header.keyId);
 		if (keyConfig === undefined) {
 			throw new OHTTPError(OHTTPErrorCode.UnknownKeyId);
 		}
@@ -472,7 +483,7 @@ export class ChunkedOHTTPServer {
 
 		const enc = header.enc;
 		const responseLabel = this.#responseLabel;
-		const responseCrypto = this.#responseCrypto;
+		const responseCrypto = this.#responseCrypto.get(suite);
 		const maxMessageSize = this.maxMessageSize;
 
 		let requestState: "open" | "final-pending" | "finished" | "failed" = "open";
@@ -593,16 +604,21 @@ export class ChunkedOHTTPServer {
 		const ctx = await this.createRequestContext(encapsulatedRequest);
 		const { recipientContext, enc, suite } = recipientState(ctx);
 
-		// Decrypt the framed body through the request decrypt transform (opens run
-		// in a concurrent window).
-		const request = await collectStream(
-			streamOfBytes(encapsulatedRequest.subarray(ctx.bytesConsumed)).pipeThrough(
-				createRequestDecryptTransform(recipientContext, this.maxMessageSize),
-			),
+		const request = await openFramedBytes(
+			encapsulatedRequest.subarray(ctx.bytesConsumed),
+			async (ciphertext, isFinal) => {
+				try {
+					return await recipientContext.Open(ciphertext, isFinal ? FINAL_CHUNK_AAD : undefined);
+				} catch {
+					throw new OHTTPError(OHTTPErrorCode.DecryptionFailed);
+				}
+			},
+			this.maxMessageSize,
+			false,
 		);
 
 		const responseLabel = this.#responseLabel;
-		const responseCrypto = this.#responseCrypto;
+		const responseCrypto = this.#responseCrypto.get(suite);
 		const maxMessageSize = this.maxMessageSize;
 		const context: ServerContext = {
 			async encryptResponse(response: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
@@ -617,12 +633,7 @@ export class ChunkedOHTTPServer {
 					responseLabel,
 					responseCrypto,
 				);
-				return collectStream(
-					streamOfBytes(response)
-						.pipeThrough(createChunkerTransform(DEFAULT_MAX_CHUNK_SIZE))
-						.pipeThrough(createResponseEncryptTransform(aead, aeadKey, aeadNonce, maxMessageSize)),
-					responseNonce,
-				);
+				return sealFramedResponseBytes(response, responseNonce, aead, aeadKey, aeadNonce);
 			},
 		};
 
@@ -659,40 +670,38 @@ export class ChunkedOHTTPServer {
 		const abort = () => void reader.cancel(signal.reason).catch(() => {});
 		if (signal.aborted) abort();
 		else signal.addEventListener("abort", abort, { once: true });
-		let buffer = new Uint8Array(0);
 		let ciphertextStream: ReadableStream<Uint8Array>;
 		let decryptTransform: ReturnType<typeof createRequestDecryptTransform>;
 		let requestCtx: ChunkedServerRequestContext;
 
 		try {
-			// Read until we have the header (7 bytes + Nenc)
-			// We need at least 7 bytes to know the KEM ID, then we can compute header size
-			while (buffer.length < 7) {
-				const { done, value } = await reader.read();
-				if (done) {
-					if (signal.aborted) throw signal.reason;
-					throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
-				}
-				buffer = concat(buffer, value);
-			}
-
-			// Parse header to get KEM ID and compute full header size
-			const kemId = ((buffer[1] ?? 0) << 8) | (buffer[2] ?? 0);
+			// Validate keyId/KEM/suite on the 7-byte prefix before reading up to 1665 bytes of enc
+			const { bytes: prefix, remainder: afterPrefix } = await readExact(
+				reader,
+				REQUEST_HEADER_SIZE,
+				signal,
+			);
+			const keyId = prefix[0] as number;
+			const kemId = ((prefix[1] as number) << 8) | (prefix[2] as number);
+			const kdfId = ((prefix[3] as number) << 8) | (prefix[4] as number);
+			const aeadId = ((prefix[5] as number) << 8) | (prefix[6] as number);
 			const encLength = getEncLength(kemId);
-			const headerSize = 7 + encLength;
-
-			// Read until we have the full header
-			while (buffer.length < headerSize) {
-				const { done, value } = await reader.read();
-				if (done) {
-					if (signal.aborted) throw signal.reason;
-					throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
-				}
-				buffer = concat(buffer, value);
+			const keyConfig = this.#keyConfigs.get(keyId);
+			if (keyConfig === undefined) {
+				throw new OHTTPError(OHTTPErrorCode.UnknownKeyId);
 			}
+			if (keyConfig.kemId !== kemId) {
+				throw new OHTTPError(OHTTPErrorCode.UnsupportedCipherSuite);
+			}
+			selectSuite(keyConfig, kdfId, aeadId);
 
-			const headerBytes = buffer.subarray(0, headerSize);
-			const remainder = buffer.subarray(headerSize);
+			const { bytes: encBytes, remainder } = await readExact(
+				reader,
+				encLength,
+				signal,
+				afterPrefix,
+			);
+			const headerBytes = concat(prefix, encBytes);
 
 			// Create request context from header
 			requestCtx = await this.createRequestContext(headerBytes);
@@ -739,7 +748,7 @@ export class ChunkedOHTTPServer {
 		const maxMessageSize = this.maxMessageSize;
 		const padding = this.#padding;
 		const responseLabel = this.#responseLabel;
-		const responseCrypto = this.#responseCrypto;
+		const responseCrypto = this.#responseCrypto.get(suite);
 
 		// Create context for encapsulating response (streaming)
 		const context: ChunkedHttpServerContext = {
@@ -747,6 +756,17 @@ export class ChunkedOHTTPServer {
 				response: Response,
 				options: StreamOperationOptions = {},
 			): Promise<Response> {
+				// Validate and start BHTTP encoding before deriving response keys
+				let bhttpStream: ReadableStream<Uint8Array>;
+				try {
+					bhttpStream = bhttpEncoder().encodeResponseStream(response, {
+						padding,
+						maxMessageSize,
+					});
+				} catch (error) {
+					throw asInvalidMessage(error);
+				}
+
 				// Generate response nonce
 				const nonceLength = getResponseNonceLength(suite);
 				const responseNonce = crypto.getRandomValues(new Uint8Array(nonceLength));
@@ -759,12 +779,9 @@ export class ChunkedOHTTPServer {
 					responseNonce,
 					responseLabel,
 					responseCrypto,
-				);
-
-				// Encode response to BHTTP stream
-				const bhttpStream = bhttpEncoder().encodeResponseStream(response, {
-					padding,
-					maxMessageSize,
+				).catch(async (error: unknown) => {
+					await bhttpStream.cancel(error).catch(() => {});
+					throw error;
 				});
 
 				// Create the encryption pipeline
@@ -786,7 +803,7 @@ export class ChunkedOHTTPServer {
 				const finalStream = streamFromReader(
 					encryptedStream.getReader(),
 					responseNonce,
-					undefined,
+					signal,
 					(error) =>
 						signal?.aborted && error === signal.reason ? error : mapBhttpEncodingError(error),
 				);

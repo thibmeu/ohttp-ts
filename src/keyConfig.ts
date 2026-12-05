@@ -365,7 +365,8 @@ export function serializeKeyConfig(config: KeyConfig): Uint8Array<ArrayBuffer> {
  * RFC 9458 Section 3.1. Only the latter code is safe for a list to skip.
  */
 export function parseKeyConfig(data: Uint8Array): KeyConfig {
-	if (data.length < 7) {
+	// Minimum valid record: keyId(1) + kemId(2) + symAlgosLen(2) + at least one 4-byte pair
+	if (data.length < 9) {
 		throw new OHTTPError(OHTTPErrorCode.InvalidKeyConfig);
 	}
 
