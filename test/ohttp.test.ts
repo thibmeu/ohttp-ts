@@ -417,6 +417,52 @@ describe("OHTTP round-trip", () => {
 		).toThrow(expect.objectContaining({ code: OHTTPErrorCode.UnsupportedCipherSuite }));
 	});
 
+	it("supports a custom responseCrypto KDF that allows one operation at a time per instance", async () => {
+		const suite = new CipherSuite(KEM_DHKEM_X25519_HKDF_SHA256, KDF_HKDF_SHA256, AEAD_AES_128_GCM);
+		const keyConfig = await generateKeyConfig(suite, 1);
+		const serialKdf = () => {
+			const inner = KDF_HKDF_SHA256();
+			let busy = false;
+			const single = async <T>(fn: () => Promise<T>): Promise<T> => {
+				if (busy) throw new Error("concurrent KDF call on one instance");
+				busy = true;
+				try {
+					return await fn();
+				} finally {
+					busy = false;
+				}
+			};
+			return {
+				...inner,
+				Extract: (salt: Uint8Array, ikm: Uint8Array) => single(() => inner.Extract(salt, ikm)),
+				Expand: (prk: Uint8Array, info: Uint8Array, L: number) =>
+					single(() => inner.Expand(prk, info, L)),
+			};
+		};
+		const responseCrypto = { kdf: serialKdf };
+
+		for (const [client, server] of [
+			[
+				new OHTTPClient(suite, keyConfig, { responseCrypto }),
+				new OHTTPServer([keyConfig], { responseCrypto }),
+			],
+			[
+				new ChunkedOHTTPClient(suite, keyConfig, { responseCrypto }),
+				new ChunkedOHTTPServer([keyConfig], { responseCrypto }),
+			],
+		] as const) {
+			await Promise.all(
+				[1, 2].map(async (id) => {
+					const payload = new Uint8Array([id, id + 10]);
+					const { encapsulatedRequest, context: clientCtx } = await client.encapsulate(payload);
+					const { context: serverCtx } = await server.decapsulate(encapsulatedRequest);
+					const encapsulatedResponse = await serverCtx.encryptResponse(payload);
+					expect(await clientCtx.decryptResponse(encapsulatedResponse)).toEqual(payload);
+				}),
+			);
+		}
+	});
+
 	it("rejects a key identifier that does not fit one byte", async () => {
 		const suite = new CipherSuite(KEM_DHKEM_X25519_HKDF_SHA256, KDF_HKDF_SHA256, AEAD_AES_128_GCM);
 		const keyConfig = { ...(await generateKeyConfig(suite, 1)), keyId: 257 };

@@ -15,7 +15,7 @@ import {
 } from "./constants.ts";
 import { FINAL_CHUNK_AAD, openResponseChunk, sealResponseChunk } from "./encapsulation.ts";
 import { OHTTPError, OHTTPErrorCode } from "./errors.ts";
-import { parseFramedChunk } from "./framing.ts";
+import { type ParsedChunk, parseFramedChunk } from "./framing.ts";
 import { asOwnedBytes, concat, createChunkBudget } from "./utils.ts";
 
 /** Read exactly `length` bytes from `reader`, returning them and any zero-copy remainder. */
@@ -520,40 +520,35 @@ export async function openFramedBytes(
 	parallel: boolean,
 ): Promise<Uint8Array<ArrayBuffer>> {
 	const claim = createChunkBudget(maxMessageSize);
-	const frames: Array<{ readonly ciphertext: Uint8Array; readonly isFinal: boolean }> = [];
+	const batchSize = parallel ? AEAD_PIPELINE_DEPTH : 1;
+	const parts: Uint8Array[] = [];
 	let offset = 0;
+	let counter = 0;
 	let finished = false;
 	while (!finished) {
-		const parsed = parseFramedChunk(data.subarray(offset), { endOfStream: true });
-		if (parsed === undefined) throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
-		if (parsed.ciphertext.length < AEAD_TAG_SIZE) {
-			throw new OHTTPError(OHTTPErrorCode.DecryptionFailed);
+		// Parse a bounded batch before starting opens so framing/budget errors cannot strand pending promises.
+		const batch: ParsedChunk<ArrayBufferLike>[] = [];
+		while (!finished && batch.length < batchSize) {
+			const parsed = parseFramedChunk(data.subarray(offset), { endOfStream: true });
+			if (parsed === undefined) throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
+			if (parsed.ciphertext.length < AEAD_TAG_SIZE) {
+				throw new OHTTPError(OHTTPErrorCode.DecryptionFailed);
+			}
+			claim(parsed.ciphertext.length - AEAD_TAG_SIZE, parsed.isFinal);
+			batch.push(parsed);
+			offset += parsed.bytesConsumed;
+			finished = parsed.isFinal;
 		}
-		claim(parsed.ciphertext.length - AEAD_TAG_SIZE, parsed.isFinal);
-		frames.push({ ciphertext: parsed.ciphertext, isFinal: parsed.isFinal });
-		offset += parsed.bytesConsumed;
-		finished = parsed.isFinal;
-	}
-	if (frames.length === 1) {
-		const only = frames[0] as { readonly ciphertext: Uint8Array; readonly isFinal: boolean };
-		return asOwnedBytes(await openFrame(only.ciphertext, only.isFinal, 0));
-	}
-	const parts: Uint8Array[] = [];
-	if (!parallel) {
-		for (let i = 0; i < frames.length; i++) {
-			const frame = frames[i] as { readonly ciphertext: Uint8Array; readonly isFinal: boolean };
-			parts.push(await openFrame(frame.ciphertext, frame.isFinal, i));
+		if (batch.length === 1) {
+			const only = batch[0] as ParsedChunk<ArrayBufferLike>;
+			const pt = await openFrame(only.ciphertext, only.isFinal, counter++);
+			if (finished && parts.length === 0) return asOwnedBytes(pt);
+			parts.push(pt);
+		} else {
+			parts.push(
+				...(await Promise.all(batch.map((f) => openFrame(f.ciphertext, f.isFinal, counter++)))),
+			);
 		}
-		return concat(parts);
-	}
-	for (let i = 0; i < frames.length; i += AEAD_PIPELINE_DEPTH) {
-		const end = Math.min(i + AEAD_PIPELINE_DEPTH, frames.length);
-		const pending: Promise<Uint8Array>[] = [];
-		for (let j = i; j < end; j++) {
-			const frame = frames[j] as { readonly ciphertext: Uint8Array; readonly isFinal: boolean };
-			pending.push(openFrame(frame.ciphertext, frame.isFinal, j));
-		}
-		parts.push(...(await Promise.all(pending)));
 	}
 	return concat(parts);
 }

@@ -2465,25 +2465,35 @@ describe("time to first byte", () => {
 		expect(reqCancel).toHaveBeenCalled();
 	});
 
-	it("cancels and unlocks streaming bodies when chunked crypto setup fails", async () => {
+	it("leaves streaming bodies untouched and clones usable when chunked crypto setup fails", {
+		timeout: 1000,
+	}, async () => {
 		const suite = new CipherSuite(KEM_DHKEM_X25519_HKDF_SHA256, KDF_HKDF_SHA256, AEAD_AES_128_GCM);
 		const keyConfig = await generateKeyConfig(suite, 1);
 
 		const reqCancel = vi.fn();
-		const reqBody = new ReadableStream<Uint8Array>({ cancel: reqCancel });
+		const reqBody = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode("request fallback"));
+				controller.close();
+			},
+			cancel: reqCancel,
+		});
+		const req = new Request("https://example.com/", {
+			method: "POST",
+			body: reqBody,
+			duplex: "half",
+		} as RequestInit);
+		const reqFallback = req.clone();
 		const failingClient = new ChunkedOHTTPClient(suite, keyConfig);
 		vi.spyOn(suite, "SetupSender").mockRejectedValueOnce(new Error("boom"));
-		await expect(
-			failingClient.encapsulateRequest(
-				new Request("https://example.com/", {
-					method: "POST",
-					body: reqBody,
-					duplex: "half",
-				} as RequestInit),
-			),
-		).rejects.toThrow(expect.objectContaining({ code: OHTTPErrorCode.EncryptionFailed }));
-		expect(reqCancel).toHaveBeenCalled();
-		expect(reqBody.locked).toBe(false);
+		await expect(failingClient.encapsulateRequest(req)).rejects.toThrow(
+			expect.objectContaining({ code: OHTTPErrorCode.EncryptionFailed }),
+		);
+		expect(reqCancel).not.toHaveBeenCalled();
+		expect(req.bodyUsed).toBe(false);
+		expect(await req.text()).toBe("request fallback");
+		expect(await reqFallback.text()).toBe("request fallback");
 
 		const client = new ChunkedOHTTPClient(suite, keyConfig);
 		const server = new ChunkedOHTTPServer([keyConfig], {
@@ -2499,9 +2509,19 @@ describe("time to first byte", () => {
 			new Request("https://gateway.example/", init),
 		);
 		const resCancel = vi.fn();
-		const resBody = new ReadableStream<Uint8Array>({ cancel: resCancel });
-		await expect(context.encapsulateResponse(new Response(resBody))).rejects.toThrow("kdf boom");
-		expect(resCancel).toHaveBeenCalled();
-		expect(resBody.locked).toBe(false);
+		const resBody = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode("response fallback"));
+				controller.close();
+			},
+			cancel: resCancel,
+		});
+		const res = new Response(resBody);
+		const resFallback = res.clone();
+		await expect(context.encapsulateResponse(res)).rejects.toThrow("kdf boom");
+		expect(resCancel).not.toHaveBeenCalled();
+		expect(res.bodyUsed).toBe(false);
+		expect(await res.text()).toBe("response fallback");
+		expect(await resFallback.text()).toBe("response fallback");
 	});
 });

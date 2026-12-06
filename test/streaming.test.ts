@@ -1,11 +1,15 @@
 import { AEAD_AES_128_GCM, type RecipientContext, type SenderContext } from "hpke";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { OHTTPErrorCode } from "../src/errors.js";
+import { frameChunk } from "../src/framing.js";
 import {
 	createRequestDecryptTransform,
 	createRequestEncryptTransform,
 	createResponseDecryptTransform,
 	createResponseEncryptTransform,
+	openFramedBytes,
 } from "../src/streaming.js";
+import { concat } from "../src/utils.js";
 import { collectStream } from "./test-utils.js";
 
 describe("streaming crypto pipeline", () => {
@@ -66,6 +70,42 @@ describe("streaming crypto pipeline", () => {
 				[1, 2, 3, 4, 5, 6].flatMap((i) => [i === 6 ? 0 : 17, ...new Uint8Array(17).fill(i)]),
 			),
 		);
+	});
+});
+
+describe("openFramedBytes", () => {
+	it.for([
+		{ parallel: false, expectedOpens: 1 },
+		{ parallel: true, expectedOpens: 4 },
+	])(
+		"should authenticate the first batch before parsing later frames (parallel=$parallel)",
+		async ({ parallel, expectedOpens }) => {
+			// Arrange: 4 well-formed frames followed by a truncated trailing frame.
+			const validFrame = frameChunk(new Uint8Array(17), false);
+			const truncatedTail = new Uint8Array([30, 1, 2, 3]);
+			const data = concat(validFrame, validFrame, validFrame, validFrame, truncatedTail);
+			const openFrame = vi.fn(async () => {
+				throw new Error("auth failed");
+			});
+
+			// Act & Assert: fails on the first batch without indexing the trailing frame.
+			await expect(openFramedBytes(data, openFrame, 1024, parallel)).rejects.toThrow("auth failed");
+			expect(openFrame).toHaveBeenCalledTimes(expectedOpens);
+		},
+	);
+
+	it("should not start async opens when a later frame in the same parallel batch fails validation", async () => {
+		// Arrange: frame 0 has valid framing, frame 1 is shorter than AEAD_TAG_SIZE.
+		const data = concat(frameChunk(new Uint8Array(17), false), frameChunk(new Uint8Array(5), true));
+		const openFrame = vi.fn(async () => {
+			throw new Error("would be unhandled if started");
+		});
+
+		// Act & Assert: rejects synchronously in the batch parser before calling openFrame.
+		await expect(openFramedBytes(data, openFrame, 1024, true)).rejects.toThrow(
+			expect.objectContaining({ code: OHTTPErrorCode.DecryptionFailed }),
+		);
+		expect(openFrame).not.toHaveBeenCalled();
 	});
 });
 

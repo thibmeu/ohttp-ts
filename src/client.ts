@@ -30,9 +30,9 @@ import {
 	FINAL_CHUNK_AAD,
 	getResponseNonceLength,
 	openResponseChunk,
-	type ResolvedResponseCrypto,
 	type ResponseCrypto,
-	resolveResponseCrypto,
+	type ResponseCryptoResolver,
+	responseCryptoResolver,
 } from "./encapsulation.ts";
 import { OHTTPError, OHTTPErrorCode } from "./errors.ts";
 import { INCREMENTAL_HEADER } from "./incremental.ts";
@@ -249,7 +249,7 @@ export class OHTTPClient {
 	readonly #aeadId: AeadId;
 	readonly #requestLabel: string;
 	readonly #responseLabel: string;
-	readonly #responseCrypto: ResolvedResponseCrypto;
+	readonly #responseCrypto: ResponseCryptoResolver;
 	readonly maxMessageSize: number;
 	readonly #padding: Padding;
 
@@ -261,7 +261,7 @@ export class OHTTPClient {
 	 * @param options - Optional configuration
 	 */
 	constructor(suite: CipherSuite, keyConfig: KeyConfig, options: OHTTPClientOptions = {}) {
-		this.#responseCrypto = resolveResponseCrypto(suite, options.responseCrypto);
+		this.#responseCrypto = responseCryptoResolver(suite, options.responseCrypto);
 		this.#suite = suite;
 		// Own copy: the public key is imported once, keyId is read per request
 		this.#keyConfig = { ...keyConfig, publicKey: new Uint8Array(keyConfig.publicKey) };
@@ -446,7 +446,7 @@ export class ChunkedOHTTPClient {
 	readonly #aeadId: AeadId;
 	readonly #requestLabel: string;
 	readonly #responseLabel: string;
-	readonly #responseCrypto: ResolvedResponseCrypto;
+	readonly #responseCrypto: ResponseCryptoResolver;
 	readonly maxMessageSize: number;
 	readonly #padding: Padding;
 
@@ -458,7 +458,7 @@ export class ChunkedOHTTPClient {
 	 * @param options - Optional configuration
 	 */
 	constructor(suite: CipherSuite, keyConfig: KeyConfig, options: ChunkedOHTTPClientOptions = {}) {
-		this.#responseCrypto = resolveResponseCrypto(suite, options.responseCrypto);
+		this.#responseCrypto = responseCryptoResolver(suite, options.responseCrypto);
 		this.#suite = suite;
 		// Own copy: the public key is imported once, keyId is read per request
 		this.#keyConfig = { ...keyConfig, publicKey: new Uint8Array(keyConfig.publicKey) };
@@ -733,7 +733,12 @@ export class ChunkedOHTTPClient {
 	): Promise<EncapsulatedChunkedRequestInit> {
 		const maxMessageSize = this.maxMessageSize;
 
-		// Validate and start BHTTP encoding before running KEM setup
+		const requestCtx = await this.createRequestContext();
+		const { senderContext, enc } = senderState(requestCtx);
+		const suite = this.#suite;
+		const responseLabel = this.#responseLabel;
+		const responseCrypto = this.#responseCrypto;
+
 		let bhttpStream: ReadableStream<Uint8Array>;
 		try {
 			bhttpStream = bhttpEncoder().encodeRequestStream(request, {
@@ -743,15 +748,6 @@ export class ChunkedOHTTPClient {
 		} catch (error) {
 			throw asInvalidMessage(error);
 		}
-
-		const requestCtx = await this.createRequestContext().catch(async (error: unknown) => {
-			await bhttpStream.cancel(error).catch(() => {});
-			throw error;
-		});
-		const { senderContext, enc } = senderState(requestCtx);
-		const suite = this.#suite;
-		const responseLabel = this.#responseLabel;
-		const responseCrypto = this.#responseCrypto;
 
 		// Create the encryption pipeline:
 		// BHTTP bytes → chunker → OHTTP encrypt → framed ciphertext

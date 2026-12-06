@@ -135,11 +135,15 @@ function overrideImpl<T extends { readonly id: number }>(
 	throw new OHTTPError(OHTTPErrorCode.UnsupportedCipherSuite);
 }
 
-/** Resolved KDF and AEAD instances cached per suite. @internal */
+/** Resolved KDF and AEAD instances. @internal */
 export interface ResolvedResponseCrypto {
 	readonly kdf: KdfImpl;
 	readonly aead: AeadImpl;
+	readonly shared?: boolean;
 }
+
+/** Yields the response crypto for one exchange. @internal */
+export type ResponseCryptoResolver = () => ResolvedResponseCrypto;
 
 /**
  * Resolve the KDF and AEAD implementations used for response encryption.
@@ -169,7 +173,26 @@ export function resolveResponseCrypto(
 }
 
 /**
- * Resolve and validate response crypto for every suite served.
+ * Validate response crypto for `suite`; built-ins are shared, caller factories
+ * re-run per exchange.
+ *
+ * @internal
+ * @throws OHTTPError UnsupportedCipherSuite
+ */
+export function responseCryptoResolver(
+	suite: CipherSuite,
+	responseCrypto?: ResponseCrypto,
+): ResponseCryptoResolver {
+	const resolved = resolveResponseCrypto(suite, responseCrypto);
+	if (responseCrypto?.kdf === undefined && responseCrypto?.aead === undefined) {
+		const shared = { ...resolved, shared: true };
+		return () => shared;
+	}
+	return () => resolveResponseCrypto(suite, responseCrypto);
+}
+
+/**
+ * Validate response crypto for every suite served, returning a resolver per suite.
  *
  * @internal
  * @throws OHTTPError UnsupportedCipherSuite
@@ -177,10 +200,10 @@ export function resolveResponseCrypto(
 export function assertResponseCrypto(
 	suites: readonly CipherSuite[],
 	responseCrypto?: ResponseCrypto,
-	cache = new Map<CipherSuite, ResolvedResponseCrypto>(),
-): Map<CipherSuite, ResolvedResponseCrypto> {
+	cache = new Map<CipherSuite, ResponseCryptoResolver>(),
+): Map<CipherSuite, ResponseCryptoResolver> {
 	for (const suite of suites) {
-		cache.set(suite, resolveResponseCrypto(suite, responseCrypto));
+		cache.set(suite, responseCryptoResolver(suite, responseCrypto));
 	}
 	return cache;
 }
@@ -458,7 +481,7 @@ export async function encapsulateResponse(
 	response: Uint8Array,
 	responseNonce: Uint8Array,
 	label: string = DEFAULT_RESPONSE_LABEL,
-	responseCrypto?: ResolvedResponseCrypto,
+	responseCrypto?: ResponseCryptoResolver,
 ): Promise<Uint8Array<ArrayBuffer>> {
 	const { recipientContext, enc, suite } = serverContext;
 
@@ -495,7 +518,7 @@ export async function decapsulateResponse(
 	clientContext: Pick<ClientEncapsulationContext, "senderContext" | "enc" | "suite">,
 	encapsulatedResponse: Uint8Array,
 	label: string = DEFAULT_RESPONSE_LABEL,
-	responseCrypto?: ResolvedResponseCrypto,
+	responseCrypto?: ResponseCryptoResolver,
 ): Promise<Uint8Array<ArrayBuffer>> {
 	const { senderContext, enc, suite } = clientContext;
 
@@ -539,7 +562,7 @@ export async function deriveResponseKeys(
 	enc: Uint8Array,
 	responseNonce: Uint8Array,
 	label: string,
-	responseCrypto?: ResolvedResponseCrypto,
+	responseCrypto?: ResponseCryptoResolver,
 ): Promise<{ aeadKey: Uint8Array; aeadNonce: Uint8Array; aead: AeadImpl }> {
 	const nonceLength = getResponseNonceLength(suite);
 
@@ -549,13 +572,19 @@ export async function deriveResponseKeys(
 	// salt = concat(enc, response_nonce)
 	const salt = concat(enc, responseNonce);
 
-	// Derive PRK and expand key and nonce in parallel (hpke deduplicates the PRK import)
-	const { kdf, aead } = responseCrypto ?? resolveResponseCrypto(suite);
+	const { kdf, aead, shared } = (responseCrypto ?? responseCryptoResolver(suite))();
 	const prk = await kdf.Extract(salt, secret);
-	const [aeadKey, aeadNonce] = await Promise.all([
-		kdf.Expand(prk, KEY_INFO, suite.AEAD.Nk),
-		kdf.Expand(prk, NONCE_INFO, suite.AEAD.Nn),
-	]);
+	let aeadKey: Uint8Array;
+	let aeadNonce: Uint8Array;
+	if (shared) {
+		[aeadKey, aeadNonce] = await Promise.all([
+			kdf.Expand(prk, KEY_INFO, suite.AEAD.Nk),
+			kdf.Expand(prk, NONCE_INFO, suite.AEAD.Nn),
+		]);
+	} else {
+		aeadKey = await kdf.Expand(prk, KEY_INFO, suite.AEAD.Nk);
+		aeadNonce = await kdf.Expand(prk, NONCE_INFO, suite.AEAD.Nn);
+	}
 
 	return { aeadKey, aeadNonce, aead };
 }

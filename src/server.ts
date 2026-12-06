@@ -32,8 +32,8 @@ import {
 	getResponseNonceLength,
 	parseRequestHeader,
 	REQUEST_HEADER_SIZE,
-	type ResolvedResponseCrypto,
 	type ResponseCrypto,
+	type ResponseCryptoResolver,
 	sealResponseChunk,
 } from "./encapsulation.ts";
 import { OHTTPError, OHTTPErrorCode } from "./errors.ts";
@@ -261,7 +261,7 @@ export class OHTTPServer {
 	readonly #keyConfigs: ReadonlyMap<number, KeyConfigWithPrivate>;
 	readonly #requestLabel: string;
 	readonly #responseLabel: string;
-	readonly #responseCrypto: Map<CipherSuite, ResolvedResponseCrypto>;
+	readonly #responseCrypto: Map<CipherSuite, ResponseCryptoResolver>;
 	readonly #maxEncapsulatedRequestSize: number;
 	readonly maxMessageSize: number;
 	readonly #padding: Padding;
@@ -276,7 +276,7 @@ export class OHTTPServer {
 		// Validation runs once, so the server keeps its own map and its own suite
 		// lists rather than whatever the caller may change afterwards.
 		this.#keyConfigs = validateKeyConfigs(keyConfigs);
-		const responseCrypto = new Map<CipherSuite, ResolvedResponseCrypto>();
+		const responseCrypto = new Map<CipherSuite, ResponseCryptoResolver>();
 		let maxEncLength = 0;
 		for (const config of this.#keyConfigs.values()) {
 			assertResponseCrypto(config.suites, options.responseCrypto, responseCrypto);
@@ -409,7 +409,7 @@ export class ChunkedOHTTPServer {
 	readonly #keyConfigs: ReadonlyMap<number, KeyConfigWithPrivate>;
 	readonly #requestLabel: string;
 	readonly #responseLabel: string;
-	readonly #responseCrypto: Map<CipherSuite, ResolvedResponseCrypto>;
+	readonly #responseCrypto: Map<CipherSuite, ResponseCryptoResolver>;
 	readonly maxMessageSize: number;
 	readonly #padding: Padding;
 
@@ -426,7 +426,7 @@ export class ChunkedOHTTPServer {
 		// Validation runs once, so the server keeps its own map and its own suite
 		// lists rather than whatever the caller may change afterwards.
 		this.#keyConfigs = validateKeyConfigs(keyConfigs);
-		const responseCrypto = new Map<CipherSuite, ResolvedResponseCrypto>();
+		const responseCrypto = new Map<CipherSuite, ResponseCryptoResolver>();
 		for (const config of this.#keyConfigs.values()) {
 			assertResponseCrypto(config.suites, options.responseCrypto, responseCrypto);
 		}
@@ -756,17 +756,6 @@ export class ChunkedOHTTPServer {
 				response: Response,
 				options: StreamOperationOptions = {},
 			): Promise<Response> {
-				// Validate and start BHTTP encoding before deriving response keys
-				let bhttpStream: ReadableStream<Uint8Array>;
-				try {
-					bhttpStream = bhttpEncoder().encodeResponseStream(response, {
-						padding,
-						maxMessageSize,
-					});
-				} catch (error) {
-					throw asInvalidMessage(error);
-				}
-
 				// Generate response nonce
 				const nonceLength = getResponseNonceLength(suite);
 				const responseNonce = crypto.getRandomValues(new Uint8Array(nonceLength));
@@ -779,10 +768,17 @@ export class ChunkedOHTTPServer {
 					responseNonce,
 					responseLabel,
 					responseCrypto,
-				).catch(async (error: unknown) => {
-					await bhttpStream.cancel(error).catch(() => {});
-					throw error;
-				});
+				);
+
+				let bhttpStream: ReadableStream<Uint8Array>;
+				try {
+					bhttpStream = bhttpEncoder().encodeResponseStream(response, {
+						padding,
+						maxMessageSize,
+					});
+				} catch (error) {
+					throw asInvalidMessage(error);
+				}
 
 				// Create the encryption pipeline
 				const chunkerTransform = createChunkerTransform(DEFAULT_MAX_CHUNK_SIZE, padding !== 0);
