@@ -16,7 +16,7 @@ import {
 import { FINAL_CHUNK_AAD, openResponseChunk, sealResponseChunk } from "./encapsulation.ts";
 import { OHTTPError, OHTTPErrorCode } from "./errors.ts";
 import { type ParsedChunk, parseFramedChunk } from "./framing.ts";
-import { asOwnedBytes, concat, createChunkBudget } from "./utils.ts";
+import { concat, createChunkBudget } from "./utils.ts";
 
 /** Read exactly `length` bytes from `reader`, returning them and any zero-copy remainder. */
 export async function readExact(
@@ -539,16 +539,10 @@ export async function openFramedBytes(
 			offset += parsed.bytesConsumed;
 			finished = parsed.isFinal;
 		}
-		if (batch.length === 1) {
-			const only = batch[0] as ParsedChunk<ArrayBufferLike>;
-			const pt = await openFrame(only.ciphertext, only.isFinal, counter++);
-			if (finished && parts.length === 0) return asOwnedBytes(pt);
-			parts.push(pt);
-		} else {
-			parts.push(
-				...(await Promise.all(batch.map((f) => openFrame(f.ciphertext, f.isFinal, counter++)))),
-			);
-		}
+		// Always copy via concat: a custom provider may reuse its output buffer.
+		parts.push(
+			...(await Promise.all(batch.map((f) => openFrame(f.ciphertext, f.isFinal, counter++)))),
+		);
 	}
 	return concat(parts);
 }

@@ -609,8 +609,11 @@ export class ChunkedOHTTPServer {
 			async (ciphertext, isFinal) => {
 				try {
 					return await recipientContext.Open(ciphertext, isFinal ? FINAL_CHUNK_AAD : undefined);
-				} catch {
-					throw new OHTTPError(OHTTPErrorCode.DecryptionFailed);
+				} catch (error) {
+					// Keep a provider's typed error, as the streaming path does.
+					throw error instanceof OHTTPError
+						? error
+						: new OHTTPError(OHTTPErrorCode.DecryptionFailed);
 				}
 			},
 			this.maxMessageSize,

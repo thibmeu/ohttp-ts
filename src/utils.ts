@@ -106,9 +106,10 @@ export function createChunkBudget(maxMessageSize: number) {
  * Narrow bytes produced by hpke to the `ArrayBuffer` backing they already have.
  *
  * hpke returns a bare `Uint8Array`, i.e. `Uint8Array<ArrayBufferLike>`, which
- * `BodyInit` rejects. These are always freshly allocated, never on a
- * `SharedArrayBuffer`, so the narrowing is free and needs no copy.
+ * `BodyInit` rejects. Built-ins allocate a fresh `ArrayBuffer`, so the
+ * narrowing is free; a custom provider may return a `SharedArrayBuffer` view,
+ * which is copied.
  */
 export function asOwnedBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
-	return bytes as Uint8Array<ArrayBuffer>;
+	return bytes.buffer instanceof ArrayBuffer ? (bytes as Uint8Array<ArrayBuffer>) : bytes.slice();
 }

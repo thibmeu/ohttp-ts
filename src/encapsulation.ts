@@ -57,7 +57,6 @@ function encodeString(s: string): Uint8Array {
 	return textEncoder.encode(s);
 }
 
-const EMPTY = new Uint8Array(0);
 const KEY_INFO = /* @__PURE__ */ encodeString("key");
 const NONCE_INFO = /* @__PURE__ */ encodeString("nonce");
 
@@ -502,7 +501,7 @@ export async function encapsulateResponse(
 	// Encrypt response using raw AEAD
 	let ct: Uint8Array;
 	try {
-		ct = await aead.Seal(aeadKey, aeadNonce, EMPTY, response);
+		ct = await aead.Seal(aeadKey, aeadNonce, new Uint8Array(0), response);
 	} catch {
 		throw new OHTTPError(OHTTPErrorCode.EncryptionFailed);
 	}
@@ -542,7 +541,7 @@ export async function decapsulateResponse(
 
 	// Decrypt response
 	try {
-		return asOwnedBytes(await aead.Open(aeadKey, aeadNonce, EMPTY, ciphertext));
+		return asOwnedBytes(await aead.Open(aeadKey, aeadNonce, new Uint8Array(0), ciphertext));
 	} catch {
 		throw new OHTTPError(OHTTPErrorCode.DecryptionFailed);
 	}
@@ -582,8 +581,9 @@ export async function deriveResponseKeys(
 			kdf.Expand(prk, NONCE_INFO, suite.AEAD.Nn),
 		]);
 	} else {
-		aeadKey = await kdf.Expand(prk, KEY_INFO, suite.AEAD.Nk);
-		aeadNonce = await kdf.Expand(prk, NONCE_INFO, suite.AEAD.Nn);
+		// Fresh buffers: a custom KDF may transfer or mutate its input.
+		aeadKey = await kdf.Expand(prk, encodeString("key"), suite.AEAD.Nk);
+		aeadNonce = await kdf.Expand(prk, encodeString("nonce"), suite.AEAD.Nn);
 	}
 
 	return { aeadKey, aeadNonce, aead };
@@ -620,7 +620,7 @@ export async function sealResponseChunk(
 	isFinal: boolean,
 ): Promise<Uint8Array<ArrayBuffer>> {
 	const chunkNonce = computeChunkNonce(baseNonce, counter);
-	const aad = isFinal ? FINAL_CHUNK_AAD : EMPTY;
+	const aad = isFinal ? FINAL_CHUNK_AAD : new Uint8Array(0);
 	try {
 		return asOwnedBytes(await aead.Seal(aeadKey, chunkNonce, aad, chunk));
 	} catch {
@@ -640,7 +640,7 @@ export async function openResponseChunk(
 	isFinal: boolean,
 ): Promise<Uint8Array<ArrayBuffer>> {
 	const chunkNonce = computeChunkNonce(baseNonce, counter);
-	const aad = isFinal ? FINAL_CHUNK_AAD : EMPTY;
+	const aad = isFinal ? FINAL_CHUNK_AAD : new Uint8Array(0);
 	try {
 		return asOwnedBytes(await aead.Open(aeadKey, chunkNonce, aad, ciphertext));
 	} catch {
