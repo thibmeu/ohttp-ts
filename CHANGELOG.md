@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-06
+
+### Changed
+
+- Faster response crypto and buffered chunked OHTTP.
+- bhttp-ts 0.7.2 rejects field values with leading or trailing whitespace. A
+  peer on 0.7.2 or earlier that sends a repeated header with an empty last
+  value now fails with `InvalidMessage`.
+
 ### Fixed
 
 - The RFC 9458 Appendix A request and response plaintexts, which omit the empty
