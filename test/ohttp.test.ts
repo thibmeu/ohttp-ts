@@ -234,6 +234,7 @@ describe("OHTTP round-trip", () => {
 		);
 		await expect(
 			server.decapsulateRequest({
+				method: "POST",
 				headers: new Headers({ "Content-Type": MediaType.REQUEST }),
 				body: requestSource.body,
 			} as Request),
@@ -807,6 +808,56 @@ describe("OHTTP Request/Response API", () => {
 		const responseBody = await innerResponse.json();
 		expect(responseBody).toEqual({ result: "success" });
 	});
+
+	it.each([
+		[MediaType.REQUEST, OHTTPClient, OHTTPServer],
+		[MediaType.CHUNKED_REQUEST, ChunkedOHTTPClient, ChunkedOHTTPServer],
+	] as const)("rejects PUT for %s", async (type, Client, Server) => {
+		const suite = new CipherSuite(KEM_DHKEM_X25519_HKDF_SHA256, KDF_HKDF_SHA256, AEAD_AES_128_GCM);
+		const key = await generateKeyConfig(suite, 1);
+		const bytes = await bhttpEncoder().encodeRequest(new Request("https://target.example/"));
+		const { encapsulatedRequest } = await new Client(suite, key).encapsulate(bytes);
+		const request = new Request("https://relay.example/", {
+			method: "PUT",
+			headers: { "Content-Type": type },
+			body: encapsulatedRequest,
+		});
+
+		await expect(new Server([key]).decapsulateRequest(request)).rejects.toMatchObject({
+			code: OHTTPErrorCode.InvalidMessage,
+		});
+	});
+
+	const expectRequest = new Request("https://target.example/", {
+		method: "POST",
+		headers: { Expect: "100-Continue" },
+	});
+	it.skipIf(!expectRequest.headers.has("expect"))(
+		"rejects 100-continue on both buffered endpoints",
+		async () => {
+			const suite = new CipherSuite(
+				KEM_DHKEM_X25519_HKDF_SHA256,
+				KDF_HKDF_SHA256,
+				AEAD_AES_128_GCM,
+			);
+			const key = await generateKeyConfig(suite, 1);
+			const client = new OHTTPClient(suite, key);
+			await expect(client.encapsulateRequest(expectRequest)).rejects.toMatchObject({
+				code: OHTTPErrorCode.InvalidMessage,
+			});
+
+			const bytes = await bhttpEncoder().encodeRequest(expectRequest);
+			const { encapsulatedRequest } = await client.encapsulate(bytes);
+			const request = new Request("https://relay.example/", {
+				method: "POST",
+				headers: { "Content-Type": MediaType.REQUEST },
+				body: encapsulatedRequest,
+			});
+			await expect(new OHTTPServer([key]).decapsulateRequest(request)).rejects.toMatchObject({
+				code: OHTTPErrorCode.InvalidMessage,
+			});
+		},
+	);
 
 	it("rejects request with wrong content-type", async () => {
 		const suite = new CipherSuite(KEM_DHKEM_X25519_HKDF_SHA256, KDF_HKDF_SHA256, AEAD_AES_128_GCM);

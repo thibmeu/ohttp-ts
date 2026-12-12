@@ -17,6 +17,18 @@ export const bhttpDecoder = (): BHttpDecoder => (decoder ??= new BHttpDecoder())
 
 export const DEFAULT_PADDING = /* @__PURE__ */ padmeWithFloor(1024);
 
+// Buffered OHTTP forbids 100-continue (RFC 9458 §5.1). Chunked OHTTP permits incremental 1xx responses.
+export function rejectContinue(request: Request): void {
+	if (
+		request.headers
+			.get("expect")
+			?.split(",")
+			.some((v) => v.trim().toLowerCase() === "100-continue")
+	) {
+		throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
+	}
+}
+
 export function resolvePadding(value: Padding, maxMessageSize: number): Padding {
 	if (typeof value === "function") {
 		const minimum = value(1);

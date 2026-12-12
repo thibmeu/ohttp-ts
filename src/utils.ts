@@ -72,7 +72,7 @@ export async function collectLimitedBody(
 				} catch {}
 				throw error;
 			}
-			parts.push(chunk);
+			if (chunk.byteLength) parts.push(chunk);
 		}
 	} finally {
 		reader.releaseLock();

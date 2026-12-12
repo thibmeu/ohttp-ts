@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Both buffered and chunked `decapsulateRequest` now require an outer `POST`.
+  Request-like objects with a missing or different `method` fail with `InvalidMessage`.
+- Buffered `encapsulateRequest` and `decapsulateRequest` now reject inner requests
+  containing `Expect: 100-continue` with `InvalidMessage`.
+
+### Fixed
+
+- Ignore empty stream chunks to avoid unnecessary memory growth when buffering bodies.
+
 ## [0.7.3] - 2026-12-06
 
 ### Changed

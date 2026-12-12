@@ -206,13 +206,9 @@ Use normal OHTTP when:
 - **Need full body** - JSON.parse(), image processing, etc.
 - **Latency-sensitive** - streaming has async overhead
 
-```typescript
-// Normal: ~3x payload memory, faster for in-memory data
-const client = new OHTTPClient(suite, keyConfig);
-
-// Chunked: ~64KB constant memory, better for large/streaming data
-const client = new ChunkedOHTTPClient(suite, keyConfig);
-```
+Streaming memory depends on source chunk size and read-ahead. Keep source
+chunks small. `ChunkedOHTTPClient.encapsulate` and `ChunkedOHTTPServer.decapsulate`
+still buffer the entire message.
 
 For streaming large requests/responses, use `ChunkedOHTTPClient`/`ChunkedOHTTPServer`:
 
@@ -257,7 +253,12 @@ for await (const chunk of finalResponse.body!) {
 }
 ```
 
-**Note**: Request/Response bodies stream through without full buffering. Only the BHTTP preamble (method/status, headers) is buffered before the body can flow when `padding: 0`; with the default padding policy, writes coalesce into 16 KiB frames.
+Default padding batches writes into 16 KiB frames. For low-latency streams,
+set `padding: 0` on the sender. This exposes write boundaries.
+
+Each chunk is authenticated individually. Wait for the body to finish successfully
+before committing changes that require a complete message. The final check can
+fail after the last content byte arrives.
 
 For the low-level bytes API, see [`examples/chunked.example.ts`](examples/chunked.example.ts).
 
@@ -359,33 +360,41 @@ bounds inside the library avoids contradictory settings at the client and gatewa
 
 ### Gateway error handling
 
-Every failure is an `OHTTPError` carrying a code: `InvalidKeyConfig`,
-`UnknownKeyId`, `UnsupportedCipherSuite`, `DecryptionFailed`,
-`EncryptionFailed`, `InvalidMessage`, and the sequence and size limit codes. Keep
-that detail for your logs. A decapsulation failure gets a plain 400
-([RFC 9458 Section 4.3](https://www.rfc-editor.org/rfc/rfc9458.html#name-request-decapsulation)).
-An error after decryption goes back encapsulated
-([Section 5.2](https://www.rfc-editor.org/rfc/rfc9458.html#name-errors)):
+Protocol failures carry an `OHTTPError` code. Invalid arguments, stream errors
+and aborts can raise native errors or the abort reason.
+
+The client chooses the inner URL. Check its origin against an allowlist and
+disable automatic redirects so a redirect cannot bypass the check.
 
 ```typescript
-import { isOHTTPError } from "ohttp-ts";
+import { isOHTTPError, type OHTTPServer } from "ohttp-ts";
 
-try {
-  const { request, context } = await gateway.decapsulateRequest(ohttpRequest);
-  // The client chooses the URL. Check its origin and do not follow redirects.
+async function handle(gateway: OHTTPServer, outer: Request): Promise<Response> {
+  let inner;
+  try {
+    inner = await gateway.decapsulateRequest(outer);
+  } catch (error) {
+    if (isOHTTPError(error)) return new Response(null, { status: 400 });
+    throw error;
+  }
+
+  const { request, context } = inner;
   if (new URL(request.url).origin !== "https://example.com") {
     await request.body?.cancel();
-    return await context.encapsulateResponse(new Response(null, { status: 403 }));
+    return context.encapsulateResponse(new Response(null, { status: 403 }));
   }
   const response = await fetch(request, { redirect: "manual" }).catch(
     () => new Response(null, { status: 502 }),
   );
-  return await context.encapsulateResponse(response);
-} catch (err) {
-  if (isOHTTPError(err)) return new Response(null, { status: 400 });
-  throw err;
+  return context.encapsulateResponse(response);
 }
 ```
+
+If Binary HTTP decoding fails or the inner request contains `Expect: 100-continue`,
+`decapsulateRequest` throws before returning a context, so this example sends a
+plain 400. To [encrypt errors after decryption](https://www.rfc-editor.org/rfc/rfc9458.html#section-5.2),
+use `gateway.decapsulate(bytes)` and keep the returned context before decoding
+and validating the inner request.
 
 ## License
 

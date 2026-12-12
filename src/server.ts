@@ -6,6 +6,7 @@ import {
 	bhttpEncoder,
 	DEFAULT_PADDING,
 	mapBhttpEncodingError,
+	rejectContinue,
 	resolvePadding,
 } from "./bhttp.ts";
 import type { StreamingRequestInit } from "./client.ts";
@@ -347,7 +348,7 @@ export class OHTTPServer {
 	async decapsulateRequest(request: Request): Promise<DecapsulatedHttpRequest> {
 		// Validate content type
 		const contentType = request.headers.get("content-type");
-		if (!isMediaType(contentType, MediaType.REQUEST)) {
+		if (request.method !== "POST" || !isMediaType(contentType, MediaType.REQUEST)) {
 			void request.body?.cancel().catch(() => {});
 			throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
 		}
@@ -357,15 +358,13 @@ export class OHTTPServer {
 		const { request: binaryRequest, context: bytesContext } =
 			await this.decapsulate(encapsulatedRequest);
 
-		// Decode Binary HTTP to Request
 		let innerRequest: Request;
 		try {
 			innerRequest = bhttpDecoder().decodeRequest(binaryRequest);
+			rejectContinue(innerRequest);
 		} catch (error) {
-			// Decryption already succeeded, so this is the client's framing bug, not
-			// a crypto failure. Reporting DecryptionFailed here would make the real
-			// ones unreadable in gateway logs, and the client learns nothing it did
-			// not already know: it encoded the plaintext.
+			// Decryption succeeded. Keep invalid plaintext separate so DecryptionFailed
+			// entries in gateway logs identify actual crypto failures.
 			throw asInvalidMessage(error);
 		}
 
@@ -658,7 +657,7 @@ export class ChunkedOHTTPServer {
 	): Promise<DecapsulatedChunkedHttpRequest> {
 		// Validate content type
 		const contentType = request.headers.get("content-type");
-		if (!isMediaType(contentType, MediaType.CHUNKED_REQUEST)) {
+		if (request.method !== "POST" || !isMediaType(contentType, MediaType.CHUNKED_REQUEST)) {
 			void request.body?.cancel().catch(() => {});
 			throw new OHTTPError(OHTTPErrorCode.InvalidMessage);
 		}

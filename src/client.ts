@@ -7,6 +7,7 @@ import {
 	bhttpEncoder,
 	DEFAULT_PADDING,
 	mapBhttpEncodingError,
+	rejectContinue,
 	resolvePadding,
 } from "./bhttp.ts";
 import {
@@ -367,6 +368,7 @@ export class OHTTPClient {
 	 * ```
 	 */
 	async encapsulateRequest(request: Request): Promise<EncapsulatedRequestInit> {
+		rejectContinue(request);
 		// Encode request to Binary HTTP
 		let binaryRequest: Uint8Array;
 		try {
