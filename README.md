@@ -34,7 +34,7 @@ import {
   KDF_HKDF_SHA256,
   KEM_DHKEM_X25519_HKDF_SHA256,
 } from "hpke";
-import { ChunkedOHTTPClient, ChunkedOHTTPServer, KeyConfig } from "ohttp-ts";
+import { OHTTPClient, OHTTPServer, KeyConfig } from "ohttp-ts";
 
 const suite = new CipherSuite(
   KEM_DHKEM_X25519_HKDF_SHA256,
@@ -44,11 +44,11 @@ const suite = new CipherSuite(
 
 // Gateway setup. Publish only KeyConfig.serialize(keyConfig).
 const keyConfig = await KeyConfig.generate(suite, 0x01);
-const gateway = new ChunkedOHTTPServer([keyConfig]);
+const gateway = new OHTTPServer([keyConfig]);
 
 // Client setup from the gateway's published configuration.
 const publicConfig = KeyConfig.parse(KeyConfig.serialize(keyConfig));
-const client = new ChunkedOHTTPClient(suite, publicConfig);
+const client = new OHTTPClient(suite, publicConfig);
 
 const originalRequest = new Request("https://target.example/api", {
   method: "POST",
@@ -73,6 +73,11 @@ const encapsulatedResponse =
 const response = await clientContext.decapsulateResponse(encapsulatedResponse);
 console.log(await response.json());
 ```
+
+This example uses buffered RFC 9458 messages. For [streaming](#chunked-ohttp-streaming),
+use `ChunkedOHTTPClient` and `ChunkedOHTTPServer` on both ends. They implement
+draft-08 and require a runtime that supports streaming request bodies.
+Use the buffered API in Firefox.
 
 Chunked endpoints use the draft's standard 16 KiB plaintext chunks. The only
 resource-policy option is the aggregate plaintext bound, for example
@@ -363,38 +368,58 @@ bounds inside the library avoids contradictory settings at the client and gatewa
 Protocol failures carry an `OHTTPError` code. Invalid arguments, stream errors
 and aborts can raise native errors or the abort reason.
 
-The client chooses the inner URL. Check its origin against an allowlist and
-disable automatic redirects so a redirect cannot bypass the check.
+[RFC 9458 Section 5.2](https://www.rfc-editor.org/rfc/rfc9458.html#section-5.2)
+requires gateways to encrypt errors detected after decryption. The buffered
+`decapsulateRequest` helper throws before returning a context if the inner
+request is invalid. Use `decapsulate` to retain the context while decoding.
+
+This example uses the default padding policy and requires `bhttp-ts` as a
+direct dependency. Before calling it, require a POST with Content-Type
+`message/ohttp-req` and enforce a size limit while reading the outer body.
+The client chooses the inner URL, so check the origin and disable redirects.
 
 ```typescript
-import { isOHTTPError, type OHTTPServer } from "ohttp-ts";
+import { BHttpDecoder, BHttpEncoder } from "bhttp-ts";
+import { isOHTTPError, MediaType, type OHTTPServer, padmeWithFloor } from "ohttp-ts";
 
-async function handle(gateway: OHTTPServer, outer: Request): Promise<Response> {
+async function handle(gateway: OHTTPServer, bytes: Uint8Array): Promise<Response> {
   let inner;
   try {
-    inner = await gateway.decapsulateRequest(outer);
+    inner = await gateway.decapsulate(bytes);
   } catch (error) {
     if (isOHTTPError(error)) return new Response(null, { status: 400 });
     throw error;
   }
 
-  const { request, context } = inner;
-  if (new URL(request.url).origin !== "https://example.com") {
-    await request.body?.cancel();
-    return context.encapsulateResponse(new Response(null, { status: 403 }));
+  const { request: plaintext, context } = inner;
+  const options = { maxMessageSize: gateway.maxMessageSize, padding: padmeWithFloor(1024) };
+  async function reply(response: Response) {
+    const encoded = await new BHttpEncoder().encodeResponse(response, options);
+    return new Response(await context.encryptResponse(encoded), {
+      headers: { "Content-Type": MediaType.RESPONSE },
+    });
   }
-  const response = await fetch(request, { redirect: "manual" }).catch(
-    () => new Response(null, { status: 502 }),
-  );
-  return context.encapsulateResponse(response);
+
+  let request;
+  try {
+    request = new BHttpDecoder().decodeRequest(plaintext);
+  } catch {
+    return reply(new Response(null, { status: 400 }));
+  }
+  const expect = request.headers.get("expect");
+  if (expect?.split(",").some(value => value.trim().toLowerCase() === "100-continue")) {
+    return reply(new Response(null, { status: 400 }));
+  }
+  if (new URL(request.url).origin !== "https://example.com") {
+    return reply(new Response(null, { status: 403 }));
+  }
+  try {
+    return await reply(await fetch(request, { redirect: "manual" }));
+  } catch {
+    return reply(new Response(null, { status: 502 }));
+  }
 }
 ```
-
-If Binary HTTP decoding fails or the inner request contains `Expect: 100-continue`,
-`decapsulateRequest` throws before returning a context, so this example sends a
-plain 400. To [encrypt errors after decryption](https://www.rfc-editor.org/rfc/rfc9458.html#section-5.2),
-use `gateway.decapsulate(bytes)` and keep the returned context before decoding
-and validating the inner request.
 
 ## License
 

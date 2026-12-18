@@ -1,6 +1,6 @@
 {
 	"name": "ohttp-ts",
-	"version": "0.7.3",
+	"version": "1.0.0",
 	"description": "Oblivious HTTP (RFC 9458) implementation with chunked extension support",
 	"type": "module",
 	"sideEffects": false,
@@ -61,32 +61,32 @@
 	},
 	"homepage": "https://github.com/thibmeu/ohttp-ts#readme",
 	"dependencies": {
-		"bhttp-ts": "0.7.2",
+		"bhttp-ts": "1.0.0",
 		"quicvarint": "0.2.2"
 	},
 	"peerDependencies": {
 		"hpke": "^1"
 	},
 	"devDependencies": {
-		"@arethetypeswrong/cli": "0.18.5",
-		"@biomejs/biome": "2.6.10",
-		"@cloudflare/vitest-plugin": "^1.9.0",
-		"@fast-check/vitest": "0.6.1",
+		"@arethetypeswrong/cli": "0.18.6",
+		"@biomejs/biome": "2.6.11",
+		"@cloudflare/vitest-plugin": "^1.13.0",
+		"@fast-check/vitest": "0.6.2",
 		"@hpke/chacha20poly1305": "1.8.1",
 		"@panva/hpke-noble": "1.1.9",
-		"@playwright/test": "1.65.2",
-		"@types/node": "26.6.11",
+		"@playwright/test": "1.66.1",
+		"@types/node": "26.6.12",
 		"@vitest/browser": "5.1.2",
 		"@vitest/browser-playwright": "5.1.2",
 		"@vitest/coverage-v8": "5.1.2",
 		"esbuild": "0.28.2",
 		"esbuild-visualizer": "0.7.0",
-		"fast-check": "4.11.0",
+		"fast-check": "5.0.1",
 		"hpke": "1.1.10",
 		"publint": "0.3.25",
-		"tsdown": "0.23.8",
-		"typescript": "7.0.2",
-		"vite": "8.4.1",
+		"tsdown": "0.23.10",
+		"typescript": "7.1.2",
+		"vite": "8.4.4",
 		"vitest": "5.1.2"
 	},
 	"overrides": {

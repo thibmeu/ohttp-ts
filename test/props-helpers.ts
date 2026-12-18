@@ -8,7 +8,7 @@
  * property sees both shrink-friendly and adversarial inputs.
  */
 
-import fc from "fast-check";
+import * as fc from "fast-check";
 
 /** Uniform bytes from a 32-bit seed (xorshift32), so every byte value is reachable. */
 function seededBytes(length: number, seed: number): Uint8Array {

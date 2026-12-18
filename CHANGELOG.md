@@ -6,8 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-18
+
 ### Changed
 
+- The Fetch APIs now use bhttp-ts 1.0.0. Both clients reject an invalid inner
+  Host header or one that disagrees with the URL authority with `InvalidMessage`
+  before reading the body.
+- Updated the property tests to fast-check 5 and refreshed development dependencies.
 - Both buffered and chunked `decapsulateRequest` now require an outer `POST`.
   Request-like objects with a missing or different `method` fail with `InvalidMessage`.
 - Buffered `encapsulateRequest` and `decapsulateRequest` now reject inner requests
@@ -15,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
+- The gateway example encrypts errors detected after successful decryption.
 - Ignore empty stream chunks to avoid unnecessary memory growth when buffering bodies.
 
 ## [0.7.3] - 2026-12-06

@@ -828,6 +828,26 @@ describe("OHTTP Request/Response API", () => {
 		});
 	});
 
+	const conflictingHost = new Request("https://target.example/", {
+		headers: { host: "other.example" },
+	});
+	it.skipIf(!conflictingHost.headers.has("host")).each([OHTTPClient, ChunkedOHTTPClient])(
+		"%s rejects a Host that conflicts with the inner URL",
+		async (Client) => {
+			const suite = new CipherSuite(
+				KEM_DHKEM_X25519_HKDF_SHA256,
+				KDF_HKDF_SHA256,
+				AEAD_AES_128_GCM,
+			);
+			const key = await generateKeyConfig(suite, 1);
+			await expect(
+				new Client(suite, key).encapsulateRequest(conflictingHost),
+			).rejects.toMatchObject({
+				code: OHTTPErrorCode.InvalidMessage,
+			});
+		},
+	);
+
 	const expectRequest = new Request("https://target.example/", {
 		method: "POST",
 		headers: { Expect: "100-Continue" },
