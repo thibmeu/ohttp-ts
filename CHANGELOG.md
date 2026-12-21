@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- The context from `ChunkedOHTTPClient.encapsulate` also has `decapsulateResponse`,
+  so a request built from Binary HTTP bytes can stream its response.
+
 ## [1.0.0] - 2026-12-18
 
 ### Changed

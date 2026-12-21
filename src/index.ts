@@ -26,6 +26,7 @@ export {
 	type ChunkedRequestContext,
 	type ChunkedResponseContext,
 	type ClientContext,
+	type EncapsulatedChunkedRequest,
 	type EncapsulatedChunkedRequestInit,
 	type EncapsulatedRequest,
 	type EncapsulatedRequestInit,

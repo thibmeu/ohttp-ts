@@ -238,6 +238,14 @@ export interface ChunkedHttpClientContext {
 }
 
 /**
+ * Result of encapsulating a request as chunked (bytes API)
+ */
+export interface EncapsulatedChunkedRequest extends EncapsulatedRequest {
+	/** Decrypts the response: complete, as bytes, or as it streams, as an HTTP Response */
+	readonly context: ClientContext & ChunkedHttpClientContext;
+}
+
+/**
  * OHTTP Client for encapsulating requests
  */
 export class OHTTPClient {
@@ -659,9 +667,10 @@ export class ChunkedOHTTPClient {
 	 * Encapsulate a complete request as chunked
 	 *
 	 * Convenience method that splits the request into chunks. The returned
-	 * context decrypts the complete chunked response, as {@link OHTTPClient.encapsulate}.
+	 * context decrypts the complete chunked response, as {@link OHTTPClient.encapsulate},
+	 * or the response as it streams, as {@link ChunkedOHTTPClient.encapsulateRequest}.
 	 */
-	async encapsulate(request: Uint8Array): Promise<EncapsulatedRequest> {
+	async encapsulate(request: Uint8Array): Promise<EncapsulatedChunkedRequest> {
 		assertMessageSize(request, this.maxMessageSize);
 		const ctx = await this.createRequestContext();
 		const { senderContext, enc } = senderState(ctx);
@@ -685,7 +694,8 @@ export class ChunkedOHTTPClient {
 		const responseLabel = this.#responseLabel;
 		const responseCrypto = this.#responseCrypto;
 		const maxMessageSize = this.maxMessageSize;
-		const context: ClientContext = {
+		const context: EncapsulatedChunkedRequest["context"] = {
+			...this.#httpContext(ctx),
 			async decryptResponse(encapsulatedResponse: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
 				const nonceLength = getResponseNonceLength(suite);
 				if (encapsulatedResponse.length < nonceLength) {
@@ -736,10 +746,7 @@ export class ChunkedOHTTPClient {
 		const maxMessageSize = this.maxMessageSize;
 
 		const requestCtx = await this.createRequestContext();
-		const { senderContext, enc } = senderState(requestCtx);
-		const suite = this.#suite;
-		const responseLabel = this.#responseLabel;
-		const responseCrypto = this.#responseCrypto;
+		const { senderContext } = senderState(requestCtx);
 
 		let bhttpStream: ReadableStream<Uint8Array>;
 		try {
@@ -768,8 +775,31 @@ export class ChunkedOHTTPClient {
 			signal.aborted && error === signal.reason ? error : mapBhttpEncodingError(error),
 		);
 
-		// Create context for decapsulating response (streaming)
-		const context: ChunkedHttpClientContext = {
+		// Build RequestInit for relay with streaming body
+		const init: StreamingRequestInit = {
+			...RELAY_INIT,
+			signal,
+			// draft-08 Section 4: ask relays to forward each chunk as it arrives
+			headers: {
+				"Content-Type": MediaType.CHUNKED_REQUEST,
+				[INCREMENTAL_HEADER]: "?1",
+			},
+			body: finalStream,
+			duplex: "half",
+		};
+
+		return { init, context: this.#httpContext(requestCtx) };
+	}
+
+	/** Context for decapsulating the response to `requestCtx` as it streams */
+	#httpContext(requestCtx: ChunkedRequestContext): ChunkedHttpClientContext {
+		const { senderContext, enc } = senderState(requestCtx);
+		const maxMessageSize = this.maxMessageSize;
+		const suite = this.#suite;
+		const responseLabel = this.#responseLabel;
+		const responseCrypto = this.#responseCrypto;
+
+		return {
 			async decapsulateResponse(
 				response: Response,
 				options: StreamOperationOptions = {},
@@ -848,20 +878,5 @@ export class ChunkedOHTTPClient {
 				);
 			},
 		};
-
-		// Build RequestInit for relay with streaming body
-		const init: StreamingRequestInit = {
-			...RELAY_INIT,
-			signal,
-			// draft-08 Section 4: ask relays to forward each chunk as it arrives
-			headers: {
-				"Content-Type": MediaType.CHUNKED_REQUEST,
-				[INCREMENTAL_HEADER]: "?1",
-			},
-			body: finalStream,
-			duplex: "half",
-		};
-
-		return { init, context };
 	}
 }
