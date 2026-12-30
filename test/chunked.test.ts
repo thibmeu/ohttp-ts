@@ -2,7 +2,7 @@ import {
 	AEAD_ChaCha20Poly1305 as NobleAEAD_ChaCha20Poly1305,
 	KDF_HKDF_SHA256 as NobleKDF_HKDF_SHA256,
 } from "@panva/hpke-noble";
-import { MessageLimitExceededError } from "bhttp-ts";
+import { BHttpRequestStreamEncoder, MessageLimitExceededError } from "bhttp-ts";
 import {
 	AEAD_AES_128_GCM,
 	AEAD_AES_256_GCM,
@@ -1235,6 +1235,58 @@ describe("chunked OHTTP with streaming BHTTP (Request/Response API)", () => {
 		expect(finalResponse.headers.get("Content-Type")).toBe("application/json");
 		const responseBody = await finalResponse.text();
 		expect(JSON.parse(responseBody)).toEqual({ status: "ok" });
+	});
+
+	it("streams the response to a request encapsulated from bytes", async () => {
+		const suite = new CipherSuite(KEM_DHKEM_X25519_HKDF_SHA256, KDF_HKDF_SHA256, AEAD_AES_128_GCM);
+		const keyConfig = await generateKeyConfig(suite, 0x01);
+		const client = new ChunkedOHTTPClient(suite, keyConfig);
+		const server = new ChunkedOHTTPServer([keyConfig], { padding: 0 });
+
+		// Browsers drop Date from a Request, so these bytes are built from fields
+		const encoder = new BHttpRequestStreamEncoder();
+		const date = "Sun, 20 Dec 2026 00:00:00 GMT";
+		const binaryRequest = concat(
+			encoder.encodePreamble("GET", "https", "example.com", "/events", new Headers({ date })),
+			encoder.encodeEnd(),
+		);
+		const exchange = async () => {
+			const { encapsulatedRequest, context } = await client.encapsulate(binaryRequest);
+			const { request, context: serverContext } = await server.decapsulateRequest(
+				new Request("https://relay.example.com/ohttp", {
+					method: "POST",
+					headers: { "Content-Type": MediaType.CHUNKED_REQUEST },
+					body: encapsulatedRequest,
+				}),
+			);
+			expect(request.url).toBe("https://example.com/events");
+			return { context, serverContext };
+		};
+
+		// The first write is readable while the response is still open
+		const { context, serverContext } = await exchange();
+		const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+		const writer = writable.getWriter();
+		void writer.write(new Uint8Array([1]));
+		const response = await context.decapsulateResponse(
+			await serverContext.encapsulateResponse(new Response(readable)),
+		);
+		const reader = response.body?.getReader();
+		expect((await reader?.read())?.value).toEqual(new Uint8Array([1]));
+		void writer.close();
+		expect((await reader?.read())?.done).toBe(true);
+
+		// Without its final chunk (a zero length and an empty sealed chunk) it fails
+		const cut = await exchange();
+		const sealed = new Uint8Array(
+			await (await cut.serverContext.encapsulateResponse(new Response("hi"))).arrayBuffer(),
+		);
+		const truncated = new Response(sealed.subarray(0, -(1 + AEAD_TAG_SIZE)), {
+			headers: { "Content-Type": MediaType.CHUNKED_RESPONSE },
+		});
+		await expect(
+			cut.context.decapsulateResponse(truncated).then((res) => res.arrayBuffer()),
+		).rejects.toBeInstanceOf(OHTTPError);
 	});
 
 	it.skipIf(!supportsChaCha20Poly1305)(

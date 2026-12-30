@@ -213,7 +213,8 @@ Use normal OHTTP when:
 
 Streaming memory depends on source chunk size and read-ahead. Keep source
 chunks small. `ChunkedOHTTPClient.encapsulate` and `ChunkedOHTTPServer.decapsulate`
-still buffer the entire message.
+still buffer the entire message. The context from `ChunkedOHTTPClient.encapsulate`
+can still stream the response, with `decapsulateResponse`.
 
 For streaming large requests/responses, use `ChunkedOHTTPClient`/`ChunkedOHTTPServer`:
 
